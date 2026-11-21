@@ -176,3 +176,14 @@ logging.basicConfig(
     level=_s("LOG_LEVEL", "INFO").upper(),
     format="%(asctime)s %(levelname)-7s %(name)s | %(message)s",
 )
+
+
+WEEKDAYS_KO = "월화수목금토일"
+TIME_RULE = ("- '지금·오늘·이번 주·요즘'처럼 시점을 묻는 질문은 [오늘] 날짜와 자료의 시기(개화 시기·운영 기간·요일 등)를 비교해 답한다. "
+             "자료의 시기가 오늘과 맞지 않으면 '지금은 그 시기가 아니다'라고 분명히 말하고, 다음 시기를 알려 준다. "
+             "오늘 해당하는 자료가 없으면 지어내지 않는다.")
+
+
+def today_line() -> str:
+    d = now_kst()
+    return f"[오늘] {d:%Y-%m-%d}({WEEKDAYS_KO[d.weekday()]}) {d:%H:%M} (한국 시간)"

@@ -19,7 +19,7 @@ import re
 from typing import AsyncIterator
 
 from .agent import SYSTEM_GUARD, rule_analysis
-from .config import BOARD_VOC, CATEGORY_LABELS, settings
+from .config import BOARD_VOC, CATEGORY_LABELS, TIME_RULE, settings, today_line
 from .live import parking_now
 from .llm import gemini, groq
 from .rag import answer_hits, expand_query, get_store
@@ -42,6 +42,7 @@ CHAT_RULES = """- 질문에는 [참고 자료]에 있는 내용만으로 답한�
 - 요일·시간·요금·인원·날짜 같은 숫자 정보는 [참고 자료]에 적힌 그대로 옮긴다. 바꿔 말하거나 요약하지 않는다(예: '월·수·금'을 '매일'로 쓰지 않음).
   같은 강좌인데 자료끼리 표기가 다르면(예: 강좌명에는 '화목', 요일 칸에는 '월~일') 추측하지 말고 두 표기를 그대로 알려 준다.
 - 법령을 근거로 답할 때는 법령명과 조문을 밝히고 적용 조건(예: 약관에 따로 정하지 않은 경우)을 함께 알려 준다. 법령상 일반 기준임을 밝히고, 개별 사안은 담당 부서 확인이 필요하다고 덧붙인다.
+""" + TIME_RULE + """
 - 2~4문장의 존댓말 평문으로 답한다. 표·제목·목록 기호·마크다운은 쓰지 않는다.
 - 사용자에게 이름·연락처 같은 개인정보를 묻지 않는다."""
 
@@ -127,7 +128,7 @@ async def chat_stream(messages: list[dict]) -> AsyncIterator[str]:
     in_domain = bool(DOMAIN_RE.search(user_texts[-1]))
     system = CHAT_INTRO + ("" if in_domain else SCOPE_RULE) + CHAT_RULES
     convo = [{"role": "system", "content": system}] + msgs[:-1] + [
-        {"role": "user", "content": f"[참고 자료]\n{ctx}\n\n[질문]\n{user_texts[-1]}"}]
+        {"role": "user", "content": f"{today_line()}\n\n[참고 자료]\n{ctx}\n\n[질문]\n{user_texts[-1]}"}]
     engine, answered = None, ""
     for provider in settings.llm_provider_order:
         try:
