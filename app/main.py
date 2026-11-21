@@ -176,7 +176,10 @@ async def health():
         stats, db_ok = {"error": type(e).__name__}, False
     return {"status": "ok" if db_ok else "db_error", "store": store.name,
             "mode": "gemini" if gemini.enabled else "offline",
-            "models": {"light": settings.llm_light, "heavy": settings.llm_heavy} if gemini.enabled else None,
+            "llm_providers": settings.llm_provider_order,
+            "models": {"groq": settings.groq_model if settings.groq_api_key else None,
+                       "light": settings.llm_light, "heavy": settings.llm_heavy} if gemini.enabled else None,
+            "live_parking": settings.live_parking,
             "search_backends": store.backends(), "data": stats, "today": today_kst().isoformat()}
 
 

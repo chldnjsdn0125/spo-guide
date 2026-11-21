@@ -135,7 +135,8 @@ LLM이 스스로 적는 확신도는 과신 경향이 있어 단독으로 쓰지
    python seed_data.py              # 스키마 생성(pgvector) + 샘플 적재
    # Gemini 키가 있으면 Gemini 임베딩도 함께 적재됨. 실제 공공데이터는 data/raw/ 에 넣고 python ingest.py --reset
    ```
-3. **Vercel 프로젝트 생성** — GitHub 저장소 import (Framework: FastAPI 또는 Other, 빌드 설정 기본값)
+3. **Vercel 프로젝트 생성** — GitHub 저장소 import. `vercel.json` 의 `"framework": "fastapi"` 로 FastAPI 함수가 만들어짐
+   (프레임워크가 Other 로 잡히면 정적 파일만 배포되고 `/api/*` 가 404 — 실제 겪은 문제)
 4. **환경변수** (Vercel → Settings → Environment Variables)
    - `DATABASE_URL` — Neon pooled 연결 문자열 (Vercel Storage 에서 Neon 연동 시 자동 주입)
    - `GEMINI_API_KEY` — 선택. 없으면 오프라인 규칙 모드
@@ -143,7 +144,8 @@ LLM이 스스로 적는 확신도는 과신 경향이 있어 단독으로 쓰지
 
 - 서버리스 함수는 데이터 적재를 하지 않습니다 (콜드 스타트 지연·중복 적재 방지). 적재는 항상 로컬에서 `seed_data.py` / `ingest.py` 로.
 - 추천 수 증가와 30명 도달 시 단계 전환은 SQL 한 문장으로 처리되어 동시 추천에도 정확합니다.
-- 주소: `https://<프로젝트명>.vercel.app` — 공식 기관으로 오인되지 않도록 기관명(kspo 등)은 넣지 않는 것을 권장
+- 운영 주소: **https://spo-guide.vercel.app** (GitHub `main` 에 push 하면 자동 배포)
+- 공식 기관으로 오인되지 않도록 주소·이름에 기관명(kspo 등)은 넣지 않음
 
 ## 실제 공공데이터 (공공데이터포털, 한국체육산업개발주식회사 제공)
 모두 무료 · 이용허락범위 제한 없음. 원본 파일명 그대로 `data/raw/` 에 두면 파일명으로 종류를 판별합니다.
