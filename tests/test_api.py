@@ -136,6 +136,7 @@ def test_chat_handoff_for_complaint(client):
 
 def test_chat_no_handoff_for_out_of_scope(client):
     assert chat(client, "오늘 서울 날씨 어때요?")[-1][1]["handoff"] is None
+    assert chat(client, "비트코인 가격 알려줘")[-1][1]["handoff"] is None
 
 
 def test_chat_follow_up_uses_previous_question(client):

@@ -20,7 +20,9 @@ from typing import AsyncIterator
 
 from .agent import SYSTEM_GUARD, rule_analysis
 from .config import BOARD_VOC, CATEGORY_LABELS, TIME_RULE, settings, today_line
-from .live import parking_now
+from .live import parking_now, weather_now
+from .facility_info import facility_info
+from .places import location_info, site_in
 from .llm import gemini, groq
 from .courses import course_overview
 from .rag import answer_hits, expand_query, get_store
@@ -36,9 +38,10 @@ CHAT_INTRO = SYSTEM_GUARD + "\n너는 한국체육산업개발(주) 국민참여
 # 범위 판단 문구 — 시설 관련 단어(DOMAIN_RE)가 없는 질문에만 넣는다.
 # (넣어 두면 '수영장 수온'처럼 자료가 없는 시설 질문까지 범위 밖으로 거절하는 경우가 있어서)
 SCOPE_RULE = """- 먼저 질문이 안내 범위인지 판단한다. 범위: 올림픽공원·스포츠센터·미사경정공원·지샘터도서관 이용, 강좌, 주차, 대관, 민원·제안 제도.
-  범위 밖 질문(날씨, 일반 상식, 다른 기관 등)이면 "죄송하지만 이 챗봇은 한국체육산업개발 시설 이용 안내만 도와드릴 수 있어요."라고만 답하고, 민원 문의를 권하지 않는다.
+  범위 밖 질문(시설 방문과 관계없는 일반 상식·시세·다른 기관 등)이면 "죄송하지만 이 챗봇은 한국체육산업개발 시설 이용 안내만 도와드릴 수 있어요."라고만 답하고, 민원 문의를 권하지 않는다.
 """
 CHAT_RULES = """- 질문에는 [참고 자료]에 있는 내용만으로 답한다. 자료에 없는 시간·요금·규정은 절대 지어내지 않는다.
+- 자료로 답했으면 '담당 부서 확인이 필요합니다'·'민원으로 문의' 문장을 붙이지 않는다. 필요하면 마지막에 문의 전화번호만 한 줄 덧붙인다.
 - 시설·이용 관련 질문인데 자료로 답할 수 없으면 "정확한 내용은 담당 부서 확인이 필요합니다. 민원으로 문의해 주시면 답변드립니다."라고 안내한다.
 - 요일·시간·요금·인원·날짜 같은 숫자 정보는 [참고 자료]에 적힌 그대로 옮긴다. 바꿔 말하거나 요약하지 않는다(예: '월·수·금'을 '매일'로 쓰지 않음).
   같은 강좌인데 자료끼리 표기가 다르면(예: 강좌명에는 '화목', 요일 칸에는 '월~일') 추측하지 말고 두 표기를 그대로 알려 준다.
@@ -48,6 +51,15 @@ CHAT_RULES = """- 질문에는 [참고 자료]에 있는 내용만으로 답한�
   항목이 3개 이상(강좌 목록·요금표·조건 등)이면 한 줄에 하나씩 '- '로 시작해 나열한다.
   굵게(**), 제목(#), 표 같은 마크다운은 쓰지 않는다. 전체 길이는 8줄 이내.
 - 질문한 상황에 해당하는 기준만 답한다(예: '한 달 다니다 그만두면' → 이용 개시 후 기준만). 해당 없는 경우까지 나열하지 않는다.
+- [실시간 날씨]가 있으면 그 값으로 답하고 기준 시각과 지역(사업장 기준)을 밝힌다. 방문·운동 계획에 도움이 되게 한 줄 덧붙여도 된다(예: 비 예보 → 우산).
+  [실시간 날씨]가 없는데 날씨를 물으면 지금 날씨 정보를 불러오지 못했다고 말한다. 날씨를 추측하지 않는다.
+- 위치·가는 길은 [위치 안내]의 주소·교통편으로 답하고 안내 페이지 주소를 알려 준다.
+  [위치 안내]에 없는 주변 정보(맛집·근처 명소 등)는 널리 알려진 내용만 짧게 말하고 '일반 정보'라고 밝힌다.
+- [이용 안내]가 있으면 운영시간·휴관·전화·요금·등록 일정은 그 내용으로 답한다. '운영 여부'는 서버가 날짜(정기휴관·공휴일)로 계산한 값이니 그대로 따르고, 등록 기간 계산값이 있으면 날짜를 구체적으로 밝힌다.
+  [이용 안내]에 없는 항목은 지어내지 말고 해당 사업장 전화번호와 안내 페이지를 알려 준다.
+- 질문한 시설과 다른 시설의 자료는 쓰지 않는다(예: 분당 센터 가는 길을 물었는데 올림픽공원 길 안내를 쓰지 않음).
+- 공식 누리집 확인 안내는 위치·운영 정보에만 붙이고, 날씨 답변에는 붙이지 않는다.
+- 요금·운영시간·규정·일정·강좌는 자료에 있는 것만 말한다.
 - 사용자에게 이름·연락처 같은 개인정보를 묻지 않는다."""
 
 # 불편 신고·건의·제안처럼 '접수'가 필요한 의도
@@ -56,6 +68,8 @@ HANDOFF_RE = re.compile(r"불편|고장|안\s*나와|안\s*돼|불친절|개선|
 
 
 LIVE_PARKING_RE = re.compile(r"주차.*(지금|현재|붐비|혼잡|자리|여유|만차|몇\s*대)|(지금|현재).*주차")
+WEATHER_RE = re.compile(r"날씨|기온|온도(?!.*(수영|물|수온))|비\s*(와|오|올)|눈\s*(와|오|올)|우산|덥|춥|더워|추워|"
+                        r"미세먼지|초미세|황사|바람\s*(불|세)|소나기|일기예보|예보")
 
 
 def _sse(event: str, data: dict) -> str:
@@ -78,7 +92,8 @@ def _clean(messages: list[dict]) -> list[dict]:
 
 # 서비스 관련 질문인지 (범위 밖 질문 — 날씨 등 — 에는 민원 접수를 권하지 않기 위함)
 DOMAIN_RE = re.compile(r"공원|센터|스포츠|수영|강좌|강습|수강|회원|주차|대관|예약|요금|환불|시설|샤워|탈의|사물함|"
-                       r"경정|도서관|체육|운동|프로그램|직원|운영|휴관|개방|입장|공연|행사|민원|제안")
+                       r"경정|도서관|체육|운동|프로그램|직원|운영|휴관|개방|입장|공연|행사|민원|제안|"
+                       r"위치|어디|주소|가는\s*길|오시는|지하철|버스|역에서|날씨|기온|비\s*(와|오|올)|미세먼지|우산")
 
 
 def _handoff(user_texts: list[str], grounded: bool) -> dict | None:
@@ -87,7 +102,9 @@ def _handoff(user_texts: list[str], grounded: bool) -> dict | None:
     joined = "\n".join(user_texts[-3:])
     wants = bool(HANDOFF_RE.search(last))
     # 범위 판단은 '마지막 질문'만 본다 — 앞 대화에 주차 얘기가 있었다고 날씨 질문을 민원으로 권하지 않도록
-    if not wants and (grounded or not DOMAIN_RE.search(last)):
+    # 날씨·위치 질문은 답을 못 해도 민원으로 넘길 일이 아님
+    if not wants and (grounded or not DOMAIN_RE.search(last) or WEATHER_RE.search(last)
+                      or re.search(r"위치|어디|주소|가는\s*길|오시는|지하철|버스|전화|연락처|운영\s*시간|휴관|몇\s*시", last)):
         return None
     board = rule_analysis(joined, "")["predicted_board"] if wants else BOARD_VOC
     title = re.sub(r"\s+", " ", last)[:40]
@@ -130,6 +147,25 @@ async def chat_stream(messages: list[dict]) -> AsyncIterator[str]:
                          f"전체 주차면수 정보는 없으므로 만차 여부는 단정하지 말 것.")
             sources.insert(0, {"title": f"실시간 주차대수 {live['count']:,}대 ({live['at']})", "category": "실시간 주차현황",
                                "source": live["source"]})
+    if WEATHER_RE.search(user_texts[-1]):  # "올림픽공원 지금 날씨 어때?" → 실시간 날씨
+        site = site_in(user_texts[-1]) or "올림픽공원"
+        wx = await weather_now(site)
+        if wx:
+            live_line = (live_line + "\n" if live_line else "") + (
+                f"[실시간 날씨] {wx['site']} 일대, {wx['at']} 기준 — 현재 {wx['now']}. 오늘 {wx['today']}. "
+                f"내일 {wx['tomorrow']}." + (f" 대기질: {wx['air']}." if wx['air'] else ""))
+            sources.insert(0, {"title": f"{wx['site']} 날씨 ({wx['at']})", "category": "실시간 날씨", "source": wx["source"]})
+    loc = location_info(user_texts[-1])
+    if loc:  # 위치 질문 → 확인된 주소·교통편 (검색으로 걸린 다른 시설의 길 안내는 제외)
+        live_line = (live_line + "\n" if live_line else "") + loc[0]
+        hits = [h for h in hits if not re.search(r"찾아가는 길|찾아오|대중교통", h.metadata.get("title") or "")
+                or (site_in(user_texts[-1]) or "올림픽공원") in (h.text or "")]
+        keep = {h.metadata.get("title") for h in hits}
+        sources = loc[1] + [x for x in sources if x["title"] in keep]
+    info = facility_info(user_texts[-1], site_in(user_texts[-1]))
+    if info:  # 운영시간·휴관·전화·등록 일정 → 확인된 이용안내 + 오늘 휴관 여부(서버 계산)
+        live_line = (live_line + "\n" if live_line else "") + info[0]
+        sources = info[1] + sources
     course_line = None
     try:  # "열려 있는 강좌 알려줘" 같은 목록 질문 → 정형 집계 (벡터 검색은 몇 개만 걸림)
         course_line = await course_overview(user_texts[-1])
@@ -138,7 +174,7 @@ async def chat_stream(messages: list[dict]) -> AsyncIterator[str]:
     if course_line:  # 집계가 있으면 검색으로 걸린 개별 강좌 몇 개는 빼서 '이것만 운영'으로 오해하지 않게
         hits = [h for h in hits if h.metadata.get("doc_type") != "course"]
         keep = {h.metadata.get("title") for h in hits}
-        sources = [x for x in sources if x["title"] in keep or x.get("category") == "실시간 주차현황"]
+        sources = [x for x in sources if x["title"] in keep or x.get("category") in ("실시간 주차현황", "실시간 날씨", "위치 안내", "이용 안내")]
         sources.insert(0, {"title": "센터별 강좌 현황 집계", "category": "스포츠센터 강좌", "source": "공공데이터포털 강좌정보"})
     yield _sse("meta", {"sources": sources})
 
@@ -178,4 +214,4 @@ async def chat_stream(messages: list[dict]) -> AsyncIterator[str]:
             "죄송합니다. 지금은 답변을 만들 수 없어요. 정확한 내용은 담당 부서 확인이 필요합니다."
         yield _sse("delta", {"text": text})
 
-    yield _sse("done", {"engine": engine, "handoff": _handoff(user_texts, grounded=bool(hits))})
+    yield _sse("done", {"engine": engine, "handoff": _handoff(user_texts, grounded=bool(hits or live_line or course_line))})

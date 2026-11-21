@@ -158,3 +158,30 @@ def test_partially_loaded_backend_is_not_used(monkeypatch):
         return partial, full
     partial, full = asyncio.run(scenario())
     assert partial == LOCAL_BACKEND and full == GEM
+
+
+# ─────────────────────────── 이용안내: 오늘 휴관·등록 기간 계산 ───────────────────────────
+def test_today_status_rules():
+    from datetime import date
+    from app.facility_info import today_status
+    assert "정기휴관" in today_status("올림픽수영장", date(2026, 12, 13))      # 12월 둘째 일요일
+    assert "아님" in today_status("올림픽수영장", date(2026, 11, 22))          # 11월 넷째 일요일
+    assert "월요일" in today_status("지샘터도서관", date(2026, 11, 23))
+    assert "공휴일" in today_status("지샘터도서관", date(2026, 12, 25))
+    assert "연중무휴" in today_status("올림픽공원", date(2026, 12, 13))
+
+
+def test_register_status_olympic_pool():
+    from datetime import date
+    from app.facility_info import register_status
+    assert "재등록 기간" in register_status("올림픽수영장", date(2026, 11, 22))
+    assert "신규" in register_status("올림픽수영장", date(2026, 11, 28))
+    assert "아님" in register_status("올림픽수영장", date(2026, 12, 5))
+    assert register_status("분당올림픽스포츠센터", date(2026, 11, 22)) == ""   # 규칙 미확인 센터는 계산 안 함
+
+
+def test_site_detection_prefers_specific_center():
+    from app.places import site_in
+    assert site_in("분당올림픽스포츠센터 전화번호") == "분당올림픽스포츠센터"
+    assert site_in("올림픽공원스포츠센터 운영시간") == "올림픽공원스포츠센터"
+    assert site_in("올림픽공원 몇 시까지") == "올림픽공원"
