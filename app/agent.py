@@ -39,7 +39,7 @@ from .config import (BOARD_NAMES, BOARD_POLICY, BOARD_PROGRAM, BOARD_VOC, BOARDS
 from .live import parking_now
 from .llm import OFFLINE, gemini
 from . import router
-from .rag import Hit, QueryVector, get_store, where
+from .rag import Hit, QueryVector, answer_hits, get_store, where
 from .safety import detect_aggressive, mask_pii, mask_terms, rule_based_soften
 from .taxonomy import (CENTERS, POLICY_FIELDS, QUESTION_RE, VOC_FIELDS, VOC_TYPES, assign_department, rule_policy_field,
                        rule_voc_field, rule_voc_type, valid_or)
@@ -745,7 +745,7 @@ async def compose_answer(state: CopilotState, qv: QueryVector | None, hits: list
         return {"instant_answer": None}
     th = settings.threshold("rag", qv.backend)
     # 내부용 '게시판 분류 기준' 문서는 사용자에게 보여 줄 답변 근거로 쓰지 않음
-    cands = [h for h in hits if h.score >= th and h.metadata.get("doc_type") != "board_guide"][:4]
+    cands = answer_hits(hits, th)
     if not cands:
         return {"instant_answer": None}
 
@@ -753,6 +753,9 @@ async def compose_answer(state: CopilotState, qv: QueryVector | None, hits: list
     prompt = f"""민원인이 글을 등록하기 전에, 아래 [공공데이터 근거]만 사용해 궁금증을 바로 해결해 주는 안내 답변을 작성하라.
 - 근거에 없는 내용은 추측하지 말고, 부족하면 "정확한 내용은 담당 부서 답변으로 안내됩니다"라고 밝힌다.
 - 문장 끝에 근거 번호 [n] 표기. 3~5문장.
+- 요일·시간·요금·인원·날짜 같은 숫자 정보는 [참고 자료]에 적힌 그대로 옮긴다. 바꿔 말하거나 요약하지 않는다(예: '월·수·금'을 '매일'로 쓰지 않음).
+  같은 강좌인데 자료끼리 표기가 다르면(예: 강좌명에는 '화목', 요일 칸에는 '월~일') 추측하지 말고 두 표기를 그대로 알려 준다.
+- 법령을 근거로 답할 때는 법령명과 조문을 밝히고 적용 조건(예: 약관에 따로 정하지 않은 경우)을 함께 알려 준다. 법령상 일반 기준임을 밝히고, 개별 사안은 담당 부서 확인이 필요하다고 덧붙인다.
 
 [공공데이터 근거]
 {ctx}

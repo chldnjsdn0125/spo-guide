@@ -22,7 +22,7 @@ from .agent import SYSTEM_GUARD, rule_analysis
 from .config import BOARD_VOC, CATEGORY_LABELS, settings
 from .live import parking_now
 from .llm import gemini, groq
-from .rag import get_store
+from .rag import answer_hits, expand_query, get_store
 from .router import model_of, LIGHT
 from .safety import mask_pii
 
@@ -31,12 +31,17 @@ log = logging.getLogger("spo.chat")
 MAX_TURNS = 8          # 기억하는 최근 메시지 수 (토큰 절약: Groq 무료 한도 분당 8천 토큰)
 MAX_CHARS = 600        # 메시지당 최대 길이
 
-CHAT_SYSTEM = SYSTEM_GUARD + """
-너는 한국체육산업개발(주) 국민참여 '이용 안내 챗봇'이다.
-- 먼저 질문이 안내 범위인지 판단한다. 범위: 올림픽공원·스포츠센터·미사경정공원·지샘터도서관 이용, 강좌, 주차, 대관, 민원·제안 제도.
+CHAT_INTRO = SYSTEM_GUARD + "\n너는 한국체육산업개발(주) 국민참여 '이용 안내 챗봇'이다.\n"
+# 범위 판단 문구 — 시설 관련 단어(DOMAIN_RE)가 없는 질문에만 넣는다.
+# (넣어 두면 '수영장 수온'처럼 자료가 없는 시설 질문까지 범위 밖으로 거절하는 경우가 있어서)
+SCOPE_RULE = """- 먼저 질문이 안내 범위인지 판단한다. 범위: 올림픽공원·스포츠센터·미사경정공원·지샘터도서관 이용, 강좌, 주차, 대관, 민원·제안 제도.
   범위 밖 질문(날씨, 일반 상식, 다른 기관 등)이면 "죄송하지만 이 챗봇은 한국체육산업개발 시설 이용 안내만 도와드릴 수 있어요."라고만 답하고, 민원 문의를 권하지 않는다.
-- 범위 안 질문은 [참고 자료]에 있는 내용만으로 답한다. 자료에 없는 시간·요금·규정은 절대 지어내지 않는다.
-- 범위 안이지만 자료로 답할 수 없으면 "정확한 내용은 담당 부서 확인이 필요합니다. 민원으로 문의해 주시면 답변드립니다."라고 안내한다.
+"""
+CHAT_RULES = """- 질문에는 [참고 자료]에 있는 내용만으로 답한다. 자료에 없는 시간·요금·규정은 절대 지어내지 않는다.
+- 시설·이용 관련 질문인데 자료로 답할 수 없으면 "정확한 내용은 담당 부서 확인이 필요합니다. 민원으로 문의해 주시면 답변드립니다."라고 안내한다.
+- 요일·시간·요금·인원·날짜 같은 숫자 정보는 [참고 자료]에 적힌 그대로 옮긴다. 바꿔 말하거나 요약하지 않는다(예: '월·수·금'을 '매일'로 쓰지 않음).
+  같은 강좌인데 자료끼리 표기가 다르면(예: 강좌명에는 '화목', 요일 칸에는 '월~일') 추측하지 말고 두 표기를 그대로 알려 준다.
+- 법령을 근거로 답할 때는 법령명과 조문을 밝히고 적용 조건(예: 약관에 따로 정하지 않은 경우)을 함께 알려 준다. 법령상 일반 기준임을 밝히고, 개별 사안은 담당 부서 확인이 필요하다고 덧붙인다.
 - 2~4문장의 존댓말 평문으로 답한다. 표·제목·목록 기호·마크다운은 쓰지 않는다.
 - 사용자에게 이름·연락처 같은 개인정보를 묻지 않는다."""
 
@@ -99,10 +104,9 @@ async def chat_stream(messages: list[dict]) -> AsyncIterator[str]:
     store = get_store()
     hits = []
     try:
-        qv = await store.embed_query(query)
-        th = settings.threshold("rag", qv.backend)
-        hits = [h for h in await store.search(qv, "kb", k=6)
-                if h.score >= th * 0.95 and h.metadata.get("doc_type") != "board_guide"][:4]
+        qv = await store.embed_query(expand_query(query))
+        th = settings.threshold("rag", qv.backend) * 0.95
+        hits = answer_hits(await store.search(qv, "kb", k=6), th)
     except Exception:
         log.exception("챗봇 검색 실패")
     sources = [{"title": h.metadata.get("title"), "category": CATEGORY_LABELS.get(h.metadata.get("category", ""), ""),
@@ -120,7 +124,9 @@ async def chat_stream(messages: list[dict]) -> AsyncIterator[str]:
     # 2) 답변 생성 (스트리밍)
     ctx = "\n\n".join([live_line] * bool(live_line) + [f"- ({h.metadata.get('source')}) {h.text}" for h in hits]) \
         or "(관련 자료 없음)"
-    convo = [{"role": "system", "content": CHAT_SYSTEM}] + msgs[:-1] + [
+    in_domain = bool(DOMAIN_RE.search(user_texts[-1]))
+    system = CHAT_INTRO + ("" if in_domain else SCOPE_RULE) + CHAT_RULES
+    convo = [{"role": "system", "content": system}] + msgs[:-1] + [
         {"role": "user", "content": f"[참고 자료]\n{ctx}\n\n[질문]\n{user_texts[-1]}"}]
     engine, answered = None, ""
     for provider in settings.llm_provider_order:

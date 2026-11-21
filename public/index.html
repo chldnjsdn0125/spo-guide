@@ -294,10 +294,16 @@ const GROUP = { policy: '국민소통', program: '국민소통', voc: '고객광
 const S = { meta: null, draft: { title: '', body: '' }, opts: {}, last: null, seq: 0, timer: null, lastKey: '', touched: {} };
 
 async function api(path, opts = {}) {
-  const r = await fetch(path, { headers: { 'Content-Type': 'application/json' }, ...opts });
+  const headers = { 'Content-Type': 'application/json' };
+  const tok = adminToken();
+  if (tok && (path.startsWith('/api/admin') || path.startsWith('/api/insights'))) headers['X-Admin-Token'] = tok;
+  const r = await fetch(path, { headers, ...opts });
   const data = await r.json().catch(() => ({}));
   if (!r.ok) { const e = new Error(data.detail || '요청을 처리하지 못했습니다'); e.status = r.status; throw e; }
   return data;
+}
+function adminToken() {
+  try { const t = JSON.parse(sessionStorage.getItem('sg_admin') || 'null'); return t && t.expires * 1000 > Date.now() ? t.token : null; } catch { return null; }
 }
 function toast(msg) { const t = $('toast'); t.textContent = msg; t.style.display = 'block'; clearTimeout(t._h); t._h = setTimeout(() => { t.style.display = 'none'; }, 2600); }
 function modal(html) { $('modalBody').innerHTML = html; $('modal').classList.add('show'); }
@@ -452,9 +458,12 @@ async function like(id) {
   try {
     const res = await api(`/api/posts/${encodeURIComponent(id)}/empathize`, { method: 'POST' });
     store.set('sg_liked', [...store.get('sg_liked', []), id]);
-    toast(res.likes_needed ? `추천했습니다. 30명까지 ${res.likes_needed}명 남았습니다.` : '30명을 달성해 숙성 단계로 넘어갑니다.');
+    toast(res.likes_needed ? `추천했습니다. 30명까지 ${res.likes_needed}명 남았습니다.` : '추천 30명을 달성했습니다. 담당자 검토 후 다음 단계로 넘어갑니다.');
     S.lastKey = ''; return res;
-  } catch (e) { toast(e.message); return null; }
+  } catch (e) {
+    if (e.status === 409) store.set('sg_liked', [...store.get('sg_liked', []), id]);  // 이미 추천한 제안
+    toast(e.message); return null;
+  }
 }
 
 // ───────────────────────── 글쓰기 + AI 도우미 ─────────────────────────
@@ -666,12 +675,46 @@ function viewMy(q) {
   });
 }
 
-// ───────────────────────── 관리자 (메뉴에 노출하지 않음) ─────────────────────────
+// ───────────────────────── 관리자 (로그인 필요) ─────────────────────────
+function viewAdminLogin(msg = '') {
+  $('view').innerHTML = `<div class="pw_form"><p>담당자 전용 화면입니다. 관리자 비밀번호를 입력해 주세요.</p>
+    <form class="row" id="adminForm"><input type="password" class="inp" name="pw" placeholder="관리자 비밀번호" aria-label="관리자 비밀번호"><button class="btn navy">로그인</button></form>
+    <p class="hint">${esc(msg)}</p></div>`;
+  $('adminForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      const r = await api('/api/admin/login', { method: 'POST', body: JSON.stringify({ password: new FormData(e.target).get('pw') }) });
+      try { sessionStorage.setItem('sg_admin', JSON.stringify(r)); } catch {}
+      viewAdmin();
+    } catch (er) { viewAdminLogin(er.message); }
+  });
+}
+const ADM = { board: '', status: '' };
 async function viewAdmin() {
-  $('view').innerHTML = '<div class="box"><span class="spinner"></span> 분석 중</div>';
-  const r = await api('/api/insights'), k = r.kpi;
-  const list = (items, fn) => items.length ? items.map(fn).join('') : '<p class="hint">해당 없음</p>';
-  $('view').innerHTML = `<div class="kpis"><div>누적 접수<b>${k.total}</b></div><div>최근 7일<b>${k.last_7d}</b></div><div>반복 주제<b>${k.clusters}</b></div><div>급증 경보<b>${k.alerts}</b></div></div>
+  if (!adminToken()) return viewAdminLogin();
+  $('view').innerHTML = '<div class="box"><span class="spinner"></span> 불러오는 중</div>';
+  let q, r;
+  try {
+    const params = new URLSearchParams(Object.entries(ADM).filter(([, v]) => v));
+    [q, r] = await Promise.all([api('/api/admin/posts?' + params), api('/api/insights')]);
+  } catch (e) {
+    if (e.status === 401 || e.status === 403) { try { sessionStorage.removeItem('sg_admin'); } catch {} return viewAdminLogin(e.message); }
+    throw e;
+  }
+  const k = r.kpi, list = (items, fn) => items.length ? items.map(fn).join('') : '<p class="hint">해당 없음</p>';
+  const stagesAll = [...new Set(S.meta.boards.flatMap((b) => b.stages))];
+  const rows = q.items.map((p) => `<tr data-adm="${esc(p.id)}"><td>${esc(p.board)}</td>
+      <td><span class="badge ${['답변완료', '논의완료', '토론종료', '숙성종료', '정책반영', '최종결과'].includes(p.status) ? 'done' : ''}">${esc(p.status)}</span>
+      ${p.review_ready ? '<span class="state ing3" style="margin-left:.4rem">30명 달성·검토 필요</span>' : ''}${p.hidden ? ' <span class="hint">(숨김)</span>' : ''}</td>
+      <td class="subject">${p.secret ? '🔒 ' : ''}${esc(p.title)}</td><td>${p.board === '정책제안' ? p.likes : '-'}</td><td>${esc(p.created_at)}</td>
+      <td>${p.answer ? '답변함' : '<span class="hint">미답변</span>'}</td></tr>`).join('');
+  $('view').innerHTML = `<div class="toolbar"><div class="total">처리 대기 목록 <b>${q.total}</b>건</div>
+      <div class="search"><select id="admBoard"><option value="">전체 게시판</option>${S.meta.boards.map((b) => `<option value="${b.code}" ${ADM.board === b.code ? 'selected' : ''}>${esc(b.name)}</option>`).join('')}</select>
+      <select id="admStatus"><option value="">전체 상태</option>${opts(stagesAll, ADM.status)}</select>
+      <button class="btn sm" id="admLogout" type="button">로그아웃</button></div></div>
+    ${q.items.length ? `<table class="tbl"><thead><tr><th>게시판</th><th>상태</th><th>제목</th><th>추천</th><th>등록일</th><th>답변</th></tr></thead><tbody>${rows}</tbody></table>` : '<div class="empty">접수된 글이 없습니다.</div>'}
+    <h3 class="page_title" style="font-size:2.4rem;margin-top:6rem">민원·제안 인사이트</h3>
+    <div class="kpis"><div>누적 접수<b>${k.total}</b></div><div>최근 7일<b>${k.last_7d}</b></div><div>반복 주제<b>${k.clusters}</b></div><div>급증 경보<b>${k.alerts}</b></div></div>
     <div class="admin_grid">
       <section><h3>신규 FAQ 추가 제안</h3>${list(r.faq_suggestions, (f, i) => `<div class="box" style="margin-bottom:1.2rem"><h4>${i + 1}. ${esc(f.label)} <span class="hint">${f.count}건</span></h4>
         ${f.examples.map((e) => `<div class="hint">· ${esc(e.title)}</div>`).join('')}<details style="margin-top:.8rem"><summary class="hint">답변 초안</summary><p><b>Q.</b> ${esc(f.draft.question)}</p><p><b>A.</b> ${esc(f.draft.answer)}</p></details></div>`)}</section>
@@ -679,6 +722,30 @@ async function viewAdmin() {
       <section><h3>유사 민원 급증 경보</h3>${list(r.spike_alerts, (a) => `<div class="box ${a.level === '경보' ? 'yellow' : ''}" style="margin-bottom:1.2rem"><h4>[${esc(a.level)}] ${esc(a.label)}</h4>
         <p class="hint">최근 3일 ${a.recent_3d}건 · 평시 ${a.expected_3d}건 (×${a.ratio})</p>${a.related_events.length ? `<p class="hint">연관 행사: ${a.related_events.map(esc).join(' / ')}</p>` : ''}</div>`)}</section>
     </div>`;
+  $('admBoard').addEventListener('change', (e) => { ADM.board = e.target.value; viewAdmin(); });
+  $('admStatus').addEventListener('change', (e) => { ADM.status = e.target.value; viewAdmin(); });
+  $('admLogout').addEventListener('click', () => { try { sessionStorage.removeItem('sg_admin'); } catch {} viewAdminLogin('로그아웃했습니다.'); });
+  document.querySelectorAll('[data-adm]').forEach((tr) => tr.addEventListener('click', () => adminEdit(q.items.find((p) => p.id === tr.dataset.adm))));
+}
+function adminEdit(p) {
+  modal(`<h3>${esc(p.board)} · ${esc(p.id)}</h3>
+    <p style="font-weight:700;margin:0">${p.secret ? '🔒 ' : ''}${esc(p.title)}</p><p class="hint" style="margin:.4rem 0 1.2rem">${esc(p.author)} · ${esc(p.created_at)}${p.site ? ' · ' + esc(p.site) : ''}${p.board === '정책제안' ? ' · 추천 ' + p.likes : ''}</p>
+    <div class="box" style="white-space:pre-line;max-height:18rem;overflow:auto">${esc(p.body)}</div>
+    ${p.review_ready ? '<p class="hint" style="color:#BB0000">추천 30명을 달성했습니다. 검토 후 단계를 \'숙성중\'으로 바꿔 주세요.</p>' : ''}
+    <label class="hint" for="admStatusSel" style="display:block;margin-top:1.2rem">단계</label>
+    <select id="admStatusSel" class="inp">${opts(p.stages, p.status)}</select>
+    <label class="hint" for="admAnswer" style="display:block;margin-top:1.2rem">답변 (등록 시 개인정보는 자동으로 가려집니다)</label>
+    <textarea id="admAnswer" class="inp" style="min-height:12rem">${esc(p.answer || '')}</textarea>
+    <label class="chk" style="margin-top:1rem"><input type="checkbox" id="admHidden" ${p.hidden ? 'checked' : ''}> 공개 목록에서 숨김</label>
+    <div class="btn_area"><button class="btn" data-close>닫기</button><button class="btn primary" id="admSave">저장</button></div>`);
+  $('admSave').addEventListener('click', async () => {
+    const body = { status: $('admStatusSel').value, hidden: $('admHidden').checked };
+    const ans = $('admAnswer').value.trim();
+    if (ans !== (p.answer || '')) body.answer = ans;
+    if (p.board === '고객의 소리' && ans && !p.answer && body.status === '처리중') body.status = '답변완료';  // 답변을 새로 달면 완료로
+    try { await api(`/api/admin/posts/${encodeURIComponent(p.id)}`, { method: 'POST', body: JSON.stringify(body) }); closeModal(); toast('저장했습니다.'); viewAdmin(); }
+    catch (e) { toast(e.message); }
+  });
 }
 
 // ───────────────────────── 이용 안내 챗봇 ─────────────────────────
@@ -723,7 +790,7 @@ async function chatSend(text) {
   };
   try {
     const r = await fetch('/api/chat', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ messages: C.history.slice(-8) }) });
-    if (!r.ok) throw new Error();
+    if (!r.ok) { const d = await r.json().catch(() => ({})); answer = d.detail || ''; throw new Error(); }
     const parse = (block) => {
       const ev = /^event: (.+)$/m.exec(block), dt = /^data: (.+)$/m.exec(block);
       if (ev && dt) { try { onEvent(ev[1], JSON.parse(dt[1])); } catch {} }

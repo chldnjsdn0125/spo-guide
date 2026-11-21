@@ -47,6 +47,21 @@ CREATE TABLE IF NOT EXISTS embeddings (
 CREATE INDEX IF NOT EXISTS documents_board_idx   ON documents (kind, (metadata->>'board'));
 CREATE INDEX IF NOT EXISTS documents_doctype_idx ON documents (kind, (metadata->>'doc_type'));
 CREATE INDEX IF NOT EXISTS embeddings_backend_idx ON embeddings (kind, backend);
+
+-- 남용 방지: 요청 횟수 제한 (서버리스 인스턴스 간 공유를 위해 DB 에서 셈). key = 구분:IP해시
+CREATE TABLE IF NOT EXISTS rate_limits (
+    key          text        PRIMARY KEY,
+    window_start timestamptz NOT NULL,
+    count        int         NOT NULL
+);
+
+-- 중복 추천 차단: 같은 사람(IP해시)이 같은 제안에 한 번만
+CREATE TABLE IF NOT EXISTS likes (
+    post_id    text        NOT NULL,
+    voter      text        NOT NULL,
+    created_ts timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (post_id, voter)
+);
 """
 
 

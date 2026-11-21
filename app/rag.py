@@ -188,6 +188,8 @@ class BaseStore:
     async def patch_metadata(self, kind: str, doc_id: str, patch: dict) -> dict | None: raise NotImplementedError
     async def increment_likes(self, doc_id: str, board: str, open_status: str, next_status: str,
                               goal: int = 30) -> dict | None: raise NotImplementedError
+    async def rate_hit(self, key: str, window_sec: int) -> int: raise NotImplementedError
+    async def like_once(self, post_id: str, voter: str) -> bool: raise NotImplementedError
 
 
 # ═══════════════════════════════ Neon PostgreSQL ═══════════════════════════════
@@ -294,10 +296,12 @@ class PgStore(BaseStore):
         return backend, hits, vecs
 
     async def patch_metadata(self, kind, doc_id, patch):
+        """patch 의 값이 None 이면 해당 항목 삭제 (예: 답변 지우기)."""
+        drop = [k for k, v in patch.items() if v is None]
         rows = await self.db.fetch(
-            "UPDATE documents SET metadata = metadata || %s::jsonb, updated_ts = now() "
+            "UPDATE documents SET metadata = (metadata || %s::jsonb) - %s::text[], updated_ts = now() "
             "WHERE kind = %s AND id = %s RETURNING metadata",
-            (json.dumps(_clean_meta(patch), ensure_ascii=False), kind, doc_id))
+            (json.dumps(_clean_meta(patch), ensure_ascii=False), drop, kind, doc_id))
         return rows[0][0] if rows else None
 
     async def increment_likes(self, doc_id, board, open_status, next_status, goal=30):
@@ -311,6 +315,24 @@ class PgStore(BaseStore):
             "RETURNING metadata",
             (goal, next_status, doc_id, board, open_status))
         return rows[0][0] if rows else None
+
+    async def rate_hit(self, key, window_sec):
+        """창(window) 안의 요청 수를 1 늘리고 현재 값을 반환. 창이 지났으면 1부터 다시."""
+        import random
+        if random.random() < 0.01:  # 가끔 오래된 기록 정리
+            await self.db.fetch("DELETE FROM rate_limits WHERE window_start < now() - interval '1 day'")
+        rows = await self.db.fetch(
+            "INSERT INTO rate_limits (key, window_start, count) VALUES (%s, now(), 1) "
+            "ON CONFLICT (key) DO UPDATE SET "
+            " count = CASE WHEN rate_limits.window_start < now() - make_interval(secs => %s) THEN 1 ELSE rate_limits.count + 1 END,"
+            " window_start = CASE WHEN rate_limits.window_start < now() - make_interval(secs => %s) THEN now() ELSE rate_limits.window_start END "
+            "RETURNING count", (key, window_sec, window_sec))
+        return int(rows[0][0])
+
+    async def like_once(self, post_id, voter):
+        rows = await self.db.fetch("INSERT INTO likes (post_id, voter) VALUES (%s, %s) ON CONFLICT DO NOTHING RETURNING post_id",
+                                   (post_id, voter))
+        return bool(rows)
 
 
 # ═══════════════════════════════ 메모리 (로컬 개발·테스트) ═══════════════════════════════
@@ -329,6 +351,8 @@ class MemoryStore(BaseStore):
         self.docs: dict[str, dict[str, Doc]] = {k: {} for k in KINDS}
         self.vecs: dict[tuple[str, str], dict[str, list[float]]] = {}
         self._lock = asyncio.Lock()
+        self._rates: dict[str, tuple[float, int]] = {}
+        self._likes: set[tuple[str, str]] = set()
 
     async def count(self, kind, backend):
         return len(self.vecs.get((kind, backend), {}))
@@ -386,6 +410,9 @@ class MemoryStore(BaseStore):
         if not d:
             return None
         d.metadata.update(_clean_meta(patch))
+        for k, v in patch.items():
+            if v is None:
+                d.metadata.pop(k, None)
         return dict(d.metadata)
 
     async def increment_likes(self, doc_id, board, open_status, next_status, goal=30):
@@ -398,6 +425,48 @@ class MemoryStore(BaseStore):
             if likes >= goal:
                 d.metadata["status"] = next_status
             return dict(d.metadata)
+
+
+    async def rate_hit(self, key, window_sec):
+        now = time.time()
+        start, n = self._rates.get(key, (now, 0))
+        if now - start > window_sec:
+            start, n = now, 0
+        self._rates[key] = (start, n + 1)
+        return n + 1
+
+    async def like_once(self, post_id, voter):
+        if (post_id, voter) in self._likes:
+            return False
+        self._likes.add((post_id, voter))
+        return True
+
+
+
+
+# ─────────────────────────── 즉답 근거 선별 (챗봇·작성 도우미 공통) ───────────────────────────
+# 법령 조문은 문어체라 구어체 질문("환불 얼마나 받아요?")과 유사도가 낮게 나온다 → 법령 문서만 기준을 낮춘다.
+LAW_RATIO = 0.9
+# 구어 → 법령 용어 보강 (검색어에만 덧붙임, 사용자에게 보이지 않음)
+QUERY_EXPANSION = {"환불": "이용료 반환 반환기준", "취소": "반환사유 계약 해제", "며칠": "반환 기간 영업일",
+                   "처리기간": "민원 처리기간", "언제까지 답": "민원 처리기간"}
+
+
+def expand_query(q: str) -> str:
+    extra = [v for k, v in QUERY_EXPANSION.items() if k in q]
+    return f"{q} {' '.join(extra)}" if extra else q
+
+
+def answer_hits(hits: list["Hit"], th: float, limit: int = 4) -> list["Hit"]:
+    """임계값을 넘는 근거만 (법령은 th×LAW_RATIO), 내부용 분류기준 문서 제외."""
+    out = []
+    for h in hits:
+        dt = h.metadata.get("doc_type")
+        if dt == "board_guide":
+            continue
+        if h.score >= (th * LAW_RATIO if dt == "law" else th):
+            out.append(h)
+    return out[:limit]
 
 
 @lru_cache(maxsize=1)

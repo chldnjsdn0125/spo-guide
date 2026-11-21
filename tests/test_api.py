@@ -52,15 +52,27 @@ def test_voc_list_never_includes_body(client):
         assert "body" not in item and "excerpt" not in item
 
 
-def test_policy_empathize_reaches_30_and_matures(client):
+def admin_headers(client):
+    tok = client.post("/api/admin/login", json={"password": "test-admin-pw"}).json()["token"]
+    return {"X-Admin-Token": tok}
+
+
+def test_policy_empathize_one_per_person_and_admin_review(client):
     res = submit(client, board="정책제안", title="공원 그늘막 확충 제안", body="여름철 그늘막을 늘려 주세요")
     pid = res["id"]
     assert res["status"] == "토론중"
-    for _ in range(29):
-        client.post(f"/api/posts/{pid}/empathize")
-    last = client.post(f"/api/posts/{pid}/empathize").json()
-    assert last["likes"] == 30 and last["status"] == "숙성중"
-    assert client.post(f"/api/posts/{pid}/empathize").status_code == 422   # 토론 종료 후 추천 불가
+    for i in range(30):                                          # 서로 다른 30명
+        r = client.post(f"/api/posts/{pid}/empathize", headers={"x-real-ip": f"10.0.0.{i}"})
+        assert r.status_code == 200
+    last = r.json()
+    assert last["likes"] == 30 and last["status"] == "토론중" and last["review_ready"]   # 자동 전환 없음
+    dup = client.post(f"/api/posts/{pid}/empathize", headers={"x-real-ip": "10.0.0.1"})
+    assert dup.status_code == 409                                # 같은 사람 두 번째 추천 차단
+    h = admin_headers(client)
+    queue = client.get("/api/admin/posts", params={"board": "policy"}, headers=h).json()["items"]
+    assert next(i for i in queue if i["id"] == pid)["review_ready"]
+    assert client.post(f"/api/admin/posts/{pid}", json={"status": "숙성중"}, headers=h).json()["status"] == "숙성중"
+    assert client.post(f"/api/posts/{pid}/empathize", headers={"x-real-ip": "10.9.9.9"}).status_code == 422
 
 
 def test_empathize_rejected_for_non_policy(client):
@@ -171,3 +183,36 @@ def test_voc_parking_complaint_gets_live_tag(client, monkeypatch):
     monkeypatch.setattr(agentmod, "parking_now", fake)
     r = client.post("/api/analyze", json={"title": "주차 대기", "body": "주차장 들어가는 데 30분 걸렸어요", "board": "고객의 소리"}).json()
     assert any("현재 주차대수 1,027대" in t["label"] for t in r["board_result"]["situation_tags"])
+
+
+# ─────────────────────────── 관리자 · 남용 방지 ───────────────────────────
+def test_admin_required_for_insights_and_queue(client):
+    assert client.get("/api/insights").status_code == 401
+    assert client.get("/api/admin/posts").status_code == 401
+    assert client.post("/api/admin/login", json={"password": "wrong"}).status_code == 401
+    assert client.get("/api/insights", headers=admin_headers(client)).status_code == 200
+
+
+def test_admin_answer_voc_and_hide(client):
+    res = submit(client, title="샤워실 고장 신고", body="일산센터 샤워실 온수가 안 나와요")
+    h = admin_headers(client)
+    r = client.post(f"/api/admin/posts/{res['id']}", json={"answer": "점검 후 수리했습니다. 담당자 010-9999-8888"}, headers=h).json()
+    assert r["status"] == "답변완료" and "010-****-8888" in r["answer"]     # 답변도 마스킹
+    mine = client.post(f"/api/posts/{res['id']}/verify", json={"password": "pw1234"}).json()
+    assert mine["status"] == "답변완료" and "수리했습니다" in mine["answer"]
+    client.post(f"/api/admin/posts/{res['id']}", json={"hidden": True}, headers=h)
+    ids = [i["id"] for i in client.get("/api/posts", params={"board": "voc", "size": 30}).json()["items"]]
+    assert res["id"] not in ids                                              # 숨김 → 공개 목록에서 제외
+    assert client.post(f"/api/admin/posts/{res['id']}", json={"status": "없는상태"}, headers=h).status_code == 422
+
+
+def test_rate_limit_blocks_burst(client, monkeypatch):
+    from app.config import settings
+    monkeypatch.setattr(settings.__class__, "rate_limit", property(lambda self: True))
+    hdr = {"x-real-ip": "203.0.113.7"}
+    codes = [client.post("/api/submit", headers=hdr, json={"title": "도배 테스트", "body": "짧은 시간 반복 등록",
+             "board": "고객의 소리", "password": "pw1234"}).status_code for _ in range(6)]
+    assert codes[:5] == [200] * 5 and codes[5] == 429
+    other = client.post("/api/submit", headers={"x-real-ip": "203.0.113.8"}, json={"title": "다른 사람", "body": "다른 사람 등록",
+                        "board": "고객의 소리", "password": "pw1234"})
+    assert other.status_code == 200                                          # 다른 사람은 영향 없음

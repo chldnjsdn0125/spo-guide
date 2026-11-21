@@ -22,7 +22,7 @@ from collections import OrderedDict
 from contextlib import asynccontextmanager
 from datetime import date
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -30,6 +30,7 @@ from pydantic import BaseModel, Field
 from .agent import AUTO, run_copilot
 from .config import (BASE_DIR, BOARD_BY_CODE, BOARD_NAMES, BOARD_POLICY, BOARD_PROGRAM, BOARD_VOC, BOARDS,
                      POLICY_FIELDS, PROGRAM_FACILITIES, SITE_NAMES, VOC_FIELDS, VOC_TYPES, settings, today_kst)
+from .guard import check_password, client_id, issue_token, rate_limit, require_admin
 from .insights import build_report
 from .llm import LOCAL_BACKEND, gemini
 from .rag import Doc, Hit, get_store, where
@@ -152,9 +153,9 @@ def _detail(h: Hit) -> dict:
             "policy_field": m.get("policy_field")}
 
 
-async def _get_post(pid: str) -> Hit:
+async def _get_post(pid: str, include_hidden: bool = False) -> Hit:
     h = await get_store().get_by_id("submissions", pid)
-    if not h or h.metadata.get("board") not in BOARD_NAMES:
+    if not h or h.metadata.get("board") not in BOARD_NAMES or (h.metadata.get("hidden") and not include_hidden):
         raise HTTPException(404, "게시글을 찾을 수 없습니다")
     return h
 
@@ -193,7 +194,8 @@ async def meta():
 
 
 @app.post("/api/analyze")
-async def analyze(req: AnalyzeReq):
+async def analyze(req: AnalyzeReq, request: Request):
+    await rate_limit(request, "analyze")
     if req.board != AUTO:
         _check_board(req.board)
     if len((req.title + req.body).strip()) < 4:
@@ -210,7 +212,8 @@ async def analyze(req: AnalyzeReq):
 
 
 @app.post("/api/submit")
-async def submit(req: SubmitReq):
+async def submit(req: SubmitReq, request: Request):
+    await rate_limit(request, "submit")
     """등록: 서버에서 한 번 더 마스킹(클라이언트 우회 방지) → 분류 검증 → 담당부서 배정 → 저장."""
     _check_board(req.board)
     title, body = mask_pii(req.title), mask_pii(req.body)
@@ -243,7 +246,7 @@ async def list_posts(board: str = "policy", page: int = 1, size: int = 9, sort: 
     name = BOARD_BY_CODE.get(board) or (board if board in BOARD_NAMES else None)
     if not name:
         raise HTTPException(422, "board 는 policy | program | voc")
-    hits = await get_store().get("submissions", where(board=name))
+    hits = [h for h in await get_store().get("submissions", where(board=name)) if not h.metadata.get("hidden")]
     counts: dict[str, int] = {}
     for h in hits:
         counts[h.metadata.get("status", "")] = counts.get(h.metadata.get("status", ""), 0) + 1
@@ -283,7 +286,8 @@ async def get_post(pid: str):
 
 
 @app.post("/api/posts/{pid}/verify")
-async def verify_post(pid: str, req: PasswordReq):
+async def verify_post(pid: str, req: PasswordReq, request: Request):
+    await rate_limit(request, "verify")
     """내 글 조회: 접수번호 + 비밀번호 (비밀글 포함 본문·담당부서·답변 확인)."""
     h = await _get_post(pid)
     m = h.metadata
@@ -296,36 +300,100 @@ async def verify_post(pid: str, req: PasswordReq):
 
 
 @app.post("/api/posts/{pid}/empathize")
-async def empathize(pid: str):
-    """정책제안 추천(공감). 30명 도달 시 '숙성중'으로 전환."""
+async def empathize(pid: str, request: Request):
+    """정책제안 추천(공감). 1인 1회. 30명이 되어도 자동 전환하지 않고 담당자 검토 대상으로 표시."""
+    await rate_limit(request, "empathize")
     h = await _get_post(pid)
     m = h.metadata
     if m.get("board") != BOARD_POLICY:
         raise HTTPException(422, "추천은 정책제안에서만 가능합니다")
     if m.get("status") != "토론중":
         raise HTTPException(422, "토론이 종료된 제안입니다")
-    # 추천 +1 과 30명 도달 시 '숙성중' 전환을 DB 에서 원자적으로 처리 (동시 추천에도 정확)
-    merged = await get_store().increment_likes(pid, BOARD_POLICY, open_status="토론중", next_status="숙성중")
+    if not await get_store().like_once(pid, client_id(request)):
+        raise HTTPException(409, "이미 추천하신 제안입니다.")
+    # 추천 +1 은 DB 에서 원자적으로 (동시 추천에도 정확). 단계는 바꾸지 않음(next_status = 현재 단계)
+    merged = await get_store().increment_likes(pid, BOARD_POLICY, open_status="토론중", next_status="토론중")
     if merged is None:
         raise HTTPException(422, "토론이 종료된 제안입니다")
     likes = int(merged.get("likes") or 0)
-    return {"id": pid, "likes": likes, "status": merged.get("status"), "likes_needed": max(0, 30 - likes)}
+    return {"id": pid, "likes": likes, "status": merged.get("status"), "likes_needed": max(0, 30 - likes),
+            "review_ready": likes >= 30}
 
 
 @app.post("/api/chat")
-async def chat(req: ChatReq):
+async def chat(req: ChatReq, request: Request):
+    await rate_limit(request, "chat")
     """이용 안내 챗봇 (SSE 스트리밍). 대화 기록은 브라우저가 보관하고 매 요청에 함께 보냄 — 서버·DB 에 저장하지 않음."""
     from .chat import chat_stream
     return StreamingResponse(chat_stream(req.messages), media_type="text/event-stream",
                              headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
+# ─────────────────────────── 관리자 ───────────────────────────
+class AdminLoginReq(BaseModel):
+    password: str = Field(..., min_length=1, max_length=100)
+
+
+class AdminUpdateReq(BaseModel):
+    answer: str | None = Field(None, max_length=4000)
+    status: str | None = None
+    hidden: bool | None = None
+
+
+@app.post("/api/admin/login")
+async def admin_login(req: AdminLoginReq, request: Request):
+    await rate_limit(request, "admin_login")
+    if not check_password(req.password):
+        raise HTTPException(401, "비밀번호가 올바르지 않습니다.")
+    token, exp = issue_token()
+    return {"token": token, "expires": exp}
+
+
 @app.get("/api/insights")
-async def insights():
+async def insights(request: Request):
+    require_admin(request)
     return await build_report()
 
 
-# 하위 호환: 이전 프론트엔드 경로
-@app.post("/api/proposals/{pid}/empathize", include_in_schema=False)
-async def empathize_legacy(pid: str):
-    return await empathize(pid)
+@app.get("/api/admin/posts")
+async def admin_posts(request: Request, board: str | None = None, status: str | None = None, limit: int = 100):
+    """처리 대기 목록 — 비밀글·숨김 글 포함 전체 (본문은 등록 시 마스킹된 상태)."""
+    require_admin(request)
+    name = BOARD_BY_CODE.get(board or "") or (board if board in BOARD_NAMES else None)
+    hits = await get_store().get("submissions", where(board=name) if name else None)
+    if status:
+        hits = [h for h in hits if h.metadata.get("status") == status]
+    hits.sort(key=lambda h: h.metadata.get("created_at", ""), reverse=True)
+    items = []
+    for h in hits[:max(1, min(limit, 300))]:
+        d = _detail(h)
+        d.update(hidden=bool(h.metadata.get("hidden")), secret=bool(h.metadata.get("secret")),
+                 review_ready=h.metadata.get("board") == BOARD_POLICY and int(h.metadata.get("likes") or 0) >= 30
+                 and h.metadata.get("status") == "토론중",
+                 stages=BOARDS[h.metadata["board"]]["stages"], answered_at=h.metadata.get("answered_at"))
+        items.append(d)
+    return {"items": items, "total": len(hits)}
+
+
+@app.post("/api/admin/posts/{pid}")
+async def admin_update(pid: str, req: AdminUpdateReq, request: Request):
+    """담당자 처리: 답변 등록 · 단계(상태) 변경 · 숨김."""
+    require_admin(request)
+    h = await _get_post(pid, include_hidden=True)
+    board = h.metadata["board"]
+    patch: dict = {}
+    if req.status is not None:
+        if req.status not in BOARDS[board]["stages"]:
+            raise HTTPException(422, f"{board} 단계는 {BOARDS[board]['stages']} 중 하나여야 합니다")
+        patch["status"] = req.status
+    if req.answer is not None:
+        patch["answer"] = mask_pii(req.answer).text.strip() or None  # 답변에도 개인정보가 들어가지 않도록
+        patch["answered_at"] = today_kst().isoformat()
+        if board == BOARD_VOC and req.status is None and patch["answer"]:
+            patch["status"] = "답변완료"
+    if req.hidden is not None:
+        patch["hidden"] = req.hidden
+    if not patch:
+        raise HTTPException(422, "변경할 내용이 없습니다")
+    merged = await get_store().patch_metadata("submissions", pid, patch)
+    return {"id": pid, **{k: merged.get(k) for k in ("status", "answer", "hidden", "answered_at")}}

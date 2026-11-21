@@ -150,6 +150,9 @@ class Settings:
     # 실시간 주차현황 API (기관 홈페이지에 공개된 키: https://www.ksponco.or.kr/pubData/64)
     parking_api_key: str = _s("PARKING_API_KEY", "PARKING21803504")
     live_parking: bool = _s("LIVE_PARKING", "on").lower() not in ("off", "0", "false")
+    # 관리자 로그인 비밀번호 (비우면 관리자 기능 비활성) · 요청 횟수 제한
+    admin_password: str = _s("ADMIN_PASSWORD")
+    rate_limit: bool = _s("RATE_LIMIT", "on").lower() not in ("off", "0", "false")
     top_k: int = 8
     misroute_min_conf: float = _f("MISROUTE_MIN_CONFIDENCE", 0.6)
     # (gemini, local) 백엔드별 코사인 유사도 임계치
