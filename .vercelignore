@@ -1,6 +1,8 @@
 .venv
 .env
+.env.local
 .pytest_cache
 __pycache__
 tests
 data/raw
+data/sample

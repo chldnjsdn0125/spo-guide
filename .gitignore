@@ -9,3 +9,5 @@ __pycache__/
 data/raw/*
 !data/raw/.gitkeep
 .DS_Store
+.vercel
+.env*
