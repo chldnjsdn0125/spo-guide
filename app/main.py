@@ -1,0 +1,328 @@
+"""FastAPI 서버: 시연용 UI + 코파일럿 / 등록 / 게시판 조회 / 내 글 조회 / 공감 / 인사이트 API.
+
+    uvicorn app.main:app --reload --port 7860
+
+공개 범위 (실제 누리집 운영 방식 반영)
+- 정책제안·프로그램운영제안: 목록·본문 공개
+- 고객의 소리: 목록에는 제목·분류·분야·상태만. 비밀글은 제목도 가림. 본문은 비밀글이 아닐 때만 공개
+- 내 글 조회: 접수번호 + 비밀번호 (실제 본인인증을 흉내 내지 않음 — 시연에서 실제 개인정보를 받지 않기 위함)
+"""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import os
+import hmac
+import json
+import logging
+import secrets
+import time
+import uuid
+from collections import OrderedDict
+from contextlib import asynccontextmanager
+from datetime import date
+
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from .agent import AUTO, run_copilot
+from .config import (BASE_DIR, BOARD_BY_CODE, BOARD_NAMES, BOARD_POLICY, BOARD_PROGRAM, BOARD_VOC, BOARDS,
+                     POLICY_FIELDS, PROGRAM_FACILITIES, SITE_NAMES, VOC_FIELDS, VOC_TYPES, settings, today_kst)
+from .insights import build_report
+from .llm import LOCAL_BACKEND, gemini
+from .rag import Doc, Hit, get_store, where
+from .safety import mask_pii
+from .taxonomy import assign_department, rule_policy_field, rule_voc_field, rule_voc_type, valid_or
+
+log = logging.getLogger("spo.main")
+PUBLIC = BASE_DIR / "public"  # Vercel 은 public/ 을 CDN 으로 제공 (로컬에서는 아래 "/" 라우트가 제공)
+
+
+# ─────────────────────────── 기동 시 데이터 준비 ───────────────────────────
+async def _ensure_data() -> None:
+    """- Neon(PgStore): 스키마만 확인. 데이터 적재는 로컬에서 `python seed_data.py` / `python ingest.py` 로 한다
+      (서버리스 함수에서 적재하면 콜드 스타트마다 느려지고 동시 실행 시 중복 적재 위험).
+    - 메모리 저장소(DATABASE_URL 없음, 로컬 개발): 기동 시 샘플을 생성·적재."""
+    store = get_store()
+    if store.name == "postgres":
+        await store.db.ensure_schema()
+        if await store.count("kb", LOCAL_BACKEND) == 0:
+            log.warning("Neon 지식베이스가 비어 있습니다 → 로컬에서 `python seed_data.py` 로 적재하세요")
+        return
+    if os.getenv("VERCEL"):
+        log.error("Vercel 에서 DATABASE_URL 이 없습니다 → Neon 연동(Storage) 또는 환경변수를 설정하세요")
+        return
+    if await store.count("kb", LOCAL_BACKEND) == 0:
+        import ingest
+        import seed_data
+        log.info("메모리 저장소에 샘플 데이터를 생성·적재합니다")
+        await asyncio.to_thread(seed_data.generate)
+        await ingest.run(source="all", backend="local")
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    try:
+        await _ensure_data()
+    except Exception:
+        log.exception("데이터 준비 실패 — 서버는 계속 기동합니다")
+    yield
+
+
+app = FastAPI(title="Spo-Guide API", version="0.4.0", lifespan=lifespan)
+if not os.getenv("VERCEL"):  # Vercel 은 public/ 을 CDN 으로 제공 (public 을 mount 하지 말 것 — Vercel 문서)
+    app.mount("/img", StaticFiles(directory=PUBLIC / "img"), name="img")
+
+
+# ─────────────────────────── 요청 모델 ───────────────────────────
+class AnalyzeReq(BaseModel):
+    title: str = Field("", max_length=200)
+    body: str = Field("", max_length=4000)
+    board: str = AUTO  # "auto" = 통합 입구(AI 배정), 게시판명 = 직접 선택
+    options: dict = Field(default_factory=dict)
+
+
+class SubmitReq(BaseModel):
+    title: str = Field(..., min_length=2, max_length=200)
+    body: str = Field(..., min_length=5, max_length=4000)
+    board: str
+    site: str | None = None
+    password: str = Field(..., min_length=4, max_length=20, description="비회원 글 조회용")
+    author: str | None = Field(None, max_length=20, description="표시 이름 (성만 노출, 예: 김**)")
+    secret: bool = True                  # 고객의 소리 비밀글 여부
+    voc_type: str | None = None          # 질문/개선/건의
+    voc_field: str | None = None         # 시설환경/제도운영/인적서비스
+    policy_field: str | None = None      # 정책제안 분야
+    reply_method: str | None = Field(None, pattern="^(email|phone)$")  # 연락처 자체는 저장하지 않음
+
+
+class ChatReq(BaseModel):
+    messages: list[dict] = Field(..., min_length=1, max_length=40)  # [{"role": "user"|"assistant", "content": str}]
+
+
+class PasswordReq(BaseModel):
+    password: str = Field(..., min_length=1, max_length=20)
+
+
+# 실시간 타이핑으로 같은 내용이 반복 요청되므로 짧은 TTL 캐시 (Gemini 무료 쿼터 보호)
+_cache: OrderedDict[str, tuple[float, dict]] = OrderedDict()
+CACHE_TTL, CACHE_MAX = 120, 256
+
+
+def _check_board(board: str) -> None:
+    if board not in BOARD_NAMES:
+        raise HTTPException(422, f"board 는 {BOARD_NAMES} 중 하나여야 합니다")
+
+
+def _hash_pw(password: str, salt: str) -> str:
+    return hashlib.pbkdf2_hmac("sha256", password.encode(), salt.encode(), 100_000).hex()
+
+
+def _days_left(created_at: str) -> int:
+    try:
+        return max(0, 30 - (today_kst() - date.fromisoformat(created_at[:10])).days)
+    except ValueError:
+        return 0
+
+
+# ─────────────────────────── 게시글 직렬화 (공개 범위 적용) ───────────────────────────
+def _summary(h: Hit) -> dict:
+    m, board = h.metadata, h.metadata.get("board")
+    base = {"id": h.id, "board": board, "status": m.get("status"), "created_at": m.get("created_at"),
+            "author": m.get("author") or "익명", "site": m.get("site")}
+    if board == BOARD_VOC:
+        secret = bool(m.get("secret"))
+        return {**base, "secret": secret, "title": "비밀글입니다." if secret else m.get("title"),
+                "voc_type": m.get("voc_type"), "voc_field": m.get("voc_field")}
+    out = {**base, "title": m.get("title"), "excerpt": (m.get("body") or "")[:90]}
+    if board == BOARD_POLICY:
+        likes = int(m.get("likes") or 0)
+        out.update(policy_field=m.get("policy_field"), likes=likes, likes_needed=max(0, 30 - likes),
+                   days_left=_days_left(m.get("created_at", "")) if m.get("status") == "토론중" else 0)
+    return out
+
+
+def _detail(h: Hit) -> dict:
+    m = h.metadata
+    return {**_summary(h), "title": m.get("title"), "body": m.get("body"), "dept": m.get("dept"),
+            "answer": m.get("answer"), "reply_method": m.get("reply_method"),
+            "voc_type": m.get("voc_type"), "voc_field": m.get("voc_field"),
+            "policy_field": m.get("policy_field")}
+
+
+async def _get_post(pid: str) -> Hit:
+    h = await get_store().get_by_id("submissions", pid)
+    if not h or h.metadata.get("board") not in BOARD_NAMES:
+        raise HTTPException(404, "게시글을 찾을 수 없습니다")
+    return h
+
+
+# ─────────────────────────── 라우트 ───────────────────────────
+@app.get("/", include_in_schema=False)
+async def index():
+    # 화면을 고치면 브라우저가 옛 파일을 재사용하지 않도록 매번 재검증
+    return FileResponse(PUBLIC / "index.html", headers={"Cache-Control": "no-cache"})
+
+
+@app.get("/api/health")
+async def health():
+    store = get_store()
+    try:
+        stats, db_ok = await store.stats(), True
+    except Exception as e:
+        log.exception("DB 상태 확인 실패")
+        stats, db_ok = {"error": type(e).__name__}, False
+    return {"status": "ok" if db_ok else "db_error", "store": store.name,
+            "mode": "gemini" if gemini.enabled else "offline",
+            "models": {"light": settings.llm_light, "heavy": settings.llm_heavy} if gemini.enabled else None,
+            "search_backends": store.backends(), "data": stats, "today": today_kst().isoformat()}
+
+
+@app.get("/api/meta")
+async def meta():
+    return {"boards": [{"name": n, **b} for n, b in BOARDS.items()], "sites": SITE_NAMES,
+            "voc_types": VOC_TYPES, "voc_fields": VOC_FIELDS, "policy_fields": POLICY_FIELDS,
+            "program_facilities": PROGRAM_FACILITIES,
+            "mode": "gemini" if gemini.enabled else "offline",
+            "models": {"light": settings.llm_light, "heavy": settings.llm_heavy}}
+
+
+@app.post("/api/analyze")
+async def analyze(req: AnalyzeReq):
+    if req.board != AUTO:
+        _check_board(req.board)
+    if len((req.title + req.body).strip()) < 4:
+        raise HTTPException(422, "분석할 내용이 너무 짧습니다")
+    key = hashlib.sha1(json.dumps(req.model_dump(), ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+    hit = _cache.get(key)
+    if hit and time.time() - hit[0] < CACHE_TTL:
+        return {**hit[1], "cached": True}
+    res = await run_copilot(req.title, req.body, req.board, req.options)
+    _cache[key] = (time.time(), res)
+    if len(_cache) > CACHE_MAX:
+        _cache.popitem(last=False)
+    return res
+
+
+@app.post("/api/submit")
+async def submit(req: SubmitReq):
+    """등록: 서버에서 한 번 더 마스킹(클라이언트 우회 방지) → 분류 검증 → 담당부서 배정 → 저장."""
+    _check_board(req.board)
+    title, body = mask_pii(req.title), mask_pii(req.body)
+    text = f"{title.text} {body.text}"
+    site = req.site if req.site in SITE_NAMES else "미상"
+    salt = secrets.token_hex(8)
+    meta = {"board": req.board, "site": site, "title": title.text, "body": body.text[:1000],
+            "created_at": today_kst().isoformat(), "likes": 0, "status": BOARDS[req.board]["default_status"],
+            "author": ((req.author or "").strip()[:1] + "**") if (req.author or "").strip() else "익명",
+            "pw_salt": salt, "pw_hash": _hash_pw(req.password, salt), "kind": "submission"}
+    if req.board == BOARD_VOC:
+        meta.update(secret=req.secret, reply_method=req.reply_method,
+                    voc_type=valid_or(req.voc_type, VOC_TYPES, rule_voc_type(text)),
+                    voc_field=valid_or(req.voc_field, VOC_FIELDS, rule_voc_field(text)))
+    elif req.board == BOARD_POLICY:
+        meta["policy_field"] = valid_or(req.policy_field, POLICY_FIELDS, rule_policy_field(text, site))
+    meta["dept"] = assign_department(req.board, site, meta.get("voc_field"), text)["name"]
+    sid = f"U{uuid.uuid4().hex[:8].upper()}"
+    await get_store().add_everywhere("submissions", [Doc(sid, f"{title.text}\n{body.text}", meta)])
+    return {"id": sid, "board": req.board, "status": meta["status"], "dept": meta["dept"],
+            "rule": BOARDS[req.board]["rule"], "masked_count": len(title.found) + len(body.found)}
+
+
+@app.get("/api/posts")
+async def list_posts(board: str = "policy", page: int = 1, size: int = 9, sort: str = "latest",
+                     status: str | None = None, facility: str | None = None, field: str | None = None,
+                     q: str | None = None, target: str = "all"):
+    """게시판 목록 (board = policy | program | voc). 고객의 소리는 본문 없이 요약만.
+    field: 정책제안 분야 탭 · facility: 프로그램 시설 탭 · q/target: 검색어(all|title|body|author)"""
+    name = BOARD_BY_CODE.get(board) or (board if board in BOARD_NAMES else None)
+    if not name:
+        raise HTTPException(422, "board 는 policy | program | voc")
+    hits = await get_store().get("submissions", where(board=name))
+    counts: dict[str, int] = {}
+    for h in hits:
+        counts[h.metadata.get("status", "")] = counts.get(h.metadata.get("status", ""), 0) + 1
+    if status:
+        hits = [h for h in hits if h.metadata.get("status") == status]
+    if facility:
+        hits = [h for h in hits if h.metadata.get("site") == facility]
+    if field:
+        hits = [h for h in hits if h.metadata.get("policy_field") == field]
+    if q and q.strip():
+        kw = q.strip().lower()
+
+        def _hit(h: Hit) -> bool:
+            m = h.metadata
+            secret = name == BOARD_VOC and m.get("secret")  # 비밀글은 본문·제목으로 검색되지 않음
+            fields = {"title": "" if secret else m.get("title", ""),
+                      "body": "" if (secret or name == BOARD_VOC) else m.get("body", ""),
+                      "author": m.get("author", "")}
+            pool = fields.values() if target == "all" else [fields.get(target, "")]
+            return any(kw in (v or "").lower() for v in pool)
+        hits = [h for h in hits if _hit(h)]
+    key = (lambda h: int(h.metadata.get("likes") or 0)) if sort == "likes" else (lambda h: h.metadata.get("created_at", ""))
+    hits.sort(key=key, reverse=True)
+    size = max(1, min(size, 30))
+    start = (max(page, 1) - 1) * size
+    return {"board": name, "total": len(hits), "page": page, "size": size,
+            "status_counts": counts, "stages": BOARDS[name]["stages"],
+            "items": [_summary(h) for h in hits[start:start + size]]}
+
+
+@app.get("/api/posts/{pid}")
+async def get_post(pid: str):
+    h = await _get_post(pid)
+    if h.metadata.get("board") == BOARD_VOC and h.metadata.get("secret"):
+        raise HTTPException(403, "비밀글입니다. 작성자는 '내 글 조회'에서 접수번호와 비밀번호로 확인할 수 있습니다.")
+    return _detail(h)
+
+
+@app.post("/api/posts/{pid}/verify")
+async def verify_post(pid: str, req: PasswordReq):
+    """내 글 조회: 접수번호 + 비밀번호 (비밀글 포함 본문·담당부서·답변 확인)."""
+    h = await _get_post(pid)
+    m = h.metadata
+    if not m.get("pw_hash"):
+        raise HTTPException(403, "비밀번호가 설정되지 않은 글입니다 (시연용 샘플 데이터).")
+    if not hmac.compare_digest(_hash_pw(req.password, m.get("pw_salt", "")), m["pw_hash"]):
+        await asyncio.sleep(0.5)  # 무차별 대입 완화
+        raise HTTPException(403, "접수번호 또는 비밀번호가 일치하지 않습니다.")
+    return _detail(h)
+
+
+@app.post("/api/posts/{pid}/empathize")
+async def empathize(pid: str):
+    """정책제안 추천(공감). 30명 도달 시 '숙성중'으로 전환."""
+    h = await _get_post(pid)
+    m = h.metadata
+    if m.get("board") != BOARD_POLICY:
+        raise HTTPException(422, "추천은 정책제안에서만 가능합니다")
+    if m.get("status") != "토론중":
+        raise HTTPException(422, "토론이 종료된 제안입니다")
+    # 추천 +1 과 30명 도달 시 '숙성중' 전환을 DB 에서 원자적으로 처리 (동시 추천에도 정확)
+    merged = await get_store().increment_likes(pid, BOARD_POLICY, open_status="토론중", next_status="숙성중")
+    if merged is None:
+        raise HTTPException(422, "토론이 종료된 제안입니다")
+    likes = int(merged.get("likes") or 0)
+    return {"id": pid, "likes": likes, "status": merged.get("status"), "likes_needed": max(0, 30 - likes)}
+
+
+@app.post("/api/chat")
+async def chat(req: ChatReq):
+    """이용 안내 챗봇 (SSE 스트리밍). 대화 기록은 브라우저가 보관하고 매 요청에 함께 보냄 — 서버·DB 에 저장하지 않음."""
+    from .chat import chat_stream
+    return StreamingResponse(chat_stream(req.messages), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+@app.get("/api/insights")
+async def insights():
+    return await build_report()
+
+
+# 하위 호환: 이전 프론트엔드 경로
+@app.post("/api/proposals/{pid}/empathize", include_in_schema=False)
+async def empathize_legacy(pid: str):
+    return await empathize(pid)

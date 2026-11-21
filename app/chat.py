@@ -1,0 +1,154 @@
+"""이용 안내 챗봇 — 공공데이터 근거 답변(스트리밍) + 필요 시 민원 접수로 연결.
+
+흐름 (요청 1회당 LLM 호출 1회)
+  1. 사용자 메시지 전부 개인정보 마스킹 (AI 로 보내기 전)
+  2. 검색: 마지막 질문 + 직전 질문을 합쳐 지식베이스 검색 → "그럼 저녁반은요?" 같은 후속 질문도 대응
+  3. 답변: Groq 스트리밍 → 실패 시 Gemini 스트리밍 → 둘 다 실패 시 근거 원문(FAQ) 그대로
+  4. 민원 연결: 불편·건의·제안 의도이거나 근거가 없으면 접수 버튼 + 대화 기반 초안 제공
+
+응답은 SSE(text/event-stream) 이벤트:
+  meta  {"sources": [...]}      → 근거 목록 (답변 전에 먼저)
+  delta {"text": "..."}         → 답변 글자 조각
+  done  {"engine", "handoff"}   → 끝. handoff 는 민원 접수 제안(없으면 null)
+"""
+from __future__ import annotations
+
+import json
+import logging
+import re
+from typing import AsyncIterator
+
+from .agent import SYSTEM_GUARD, rule_analysis
+from .config import BOARD_VOC, CATEGORY_LABELS, settings
+from .live import parking_now
+from .llm import gemini, groq
+from .rag import get_store
+from .router import model_of, LIGHT
+from .safety import mask_pii
+
+log = logging.getLogger("spo.chat")
+
+MAX_TURNS = 8          # 기억하는 최근 메시지 수 (토큰 절약: Groq 무료 한도 분당 8천 토큰)
+MAX_CHARS = 600        # 메시지당 최대 길이
+
+CHAT_SYSTEM = SYSTEM_GUARD + """
+너는 한국체육산업개발(주) 국민참여 '이용 안내 챗봇'이다.
+- 먼저 질문이 안내 범위인지 판단한다. 범위: 올림픽공원·스포츠센터·미사경정공원·지샘터도서관 이용, 강좌, 주차, 대관, 민원·제안 제도.
+  범위 밖 질문(날씨, 일반 상식, 다른 기관 등)이면 "죄송하지만 이 챗봇은 한국체육산업개발 시설 이용 안내만 도와드릴 수 있어요."라고만 답하고, 민원 문의를 권하지 않는다.
+- 범위 안 질문은 [참고 자료]에 있는 내용만으로 답한다. 자료에 없는 시간·요금·규정은 절대 지어내지 않는다.
+- 범위 안이지만 자료로 답할 수 없으면 "정확한 내용은 담당 부서 확인이 필요합니다. 민원으로 문의해 주시면 답변드립니다."라고 안내한다.
+- 2~4문장의 존댓말 평문으로 답한다. 표·제목·목록 기호·마크다운은 쓰지 않는다.
+- 사용자에게 이름·연락처 같은 개인정보를 묻지 않는다."""
+
+# 불편 신고·건의·제안처럼 '접수'가 필요한 의도
+HANDOFF_RE = re.compile(r"불편|고장|안\s*나와|안\s*돼|불친절|개선|건의|제안|요청|해\s*주세요|해주세요|만들어|개설|신설|"
+                        r"늘려|바꿔|환불해|신고|항의|민원")
+
+
+LIVE_PARKING_RE = re.compile(r"주차.*(지금|현재|붐비|혼잡|자리|여유|만차|몇\s*대)|(지금|현재).*주차")
+
+
+def _sse(event: str, data: dict) -> str:
+    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+def _clean(messages: list[dict]) -> list[dict]:
+    """역할 검증 + 길이 제한 + 사용자 메시지 개인정보 마스킹 (AI 로 보내기 전에)."""
+    out = []
+    for m in messages[-MAX_TURNS:]:
+        role = m.get("role")
+        text = str(m.get("content") or "")[:MAX_CHARS].strip()
+        if role not in ("user", "assistant") or not text:
+            continue
+        if role == "user":
+            text = mask_pii(text).text
+        out.append({"role": role, "content": text})
+    return out
+
+
+# 서비스 관련 질문인지 (범위 밖 질문 — 날씨 등 — 에는 민원 접수를 권하지 않기 위함)
+DOMAIN_RE = re.compile(r"공원|센터|스포츠|수영|강좌|강습|수강|회원|주차|대관|예약|요금|환불|시설|샤워|탈의|사물함|"
+                       r"경정|도서관|체육|운동|프로그램|직원|운영|휴관|개방|입장|공연|행사|민원|제안")
+
+
+def _handoff(user_texts: list[str], grounded: bool) -> dict | None:
+    """민원 접수 제안: 불편·건의·제안 의도이거나, 서비스 관련인데 자료로 답하지 못한 질문."""
+    last = user_texts[-1]
+    joined = "\n".join(user_texts[-3:])
+    wants = bool(HANDOFF_RE.search(last))
+    # 범위 판단은 '마지막 질문'만 본다 — 앞 대화에 주차 얘기가 있었다고 날씨 질문을 민원으로 권하지 않도록
+    if not wants and (grounded or not DOMAIN_RE.search(last)):
+        return None
+    board = rule_analysis(joined, "")["predicted_board"] if wants else BOARD_VOC
+    title = re.sub(r"\s+", " ", last)[:40]
+    return {"reason": "request" if wants else "unanswered", "board": board,
+            "title": title, "body": joined,
+            "message": ("이 내용은 담당 부서에 정식으로 접수하시면 답변을 받으실 수 있어요."
+                        if wants else "자료에서 답을 찾지 못했어요. 담당 부서에 문의로 남기시겠어요?")}
+
+
+async def chat_stream(messages: list[dict]) -> AsyncIterator[str]:
+    msgs = _clean(messages)
+    user_texts = [m["content"] for m in msgs if m["role"] == "user"]
+    if not user_texts:
+        yield _sse("done", {"engine": None, "handoff": None, "error": "질문을 입력해 주세요."})
+        return
+
+    # 1) 검색 — 마지막 질문 + 직전 질문 (후속 질문 대응, 추가 LLM 호출 없음)
+    query = "\n".join(user_texts[-2:])
+    store = get_store()
+    hits = []
+    try:
+        qv = await store.embed_query(query)
+        th = settings.threshold("rag", qv.backend)
+        hits = [h for h in await store.search(qv, "kb", k=6)
+                if h.score >= th * 0.95 and h.metadata.get("doc_type") != "board_guide"][:4]
+    except Exception:
+        log.exception("챗봇 검색 실패")
+    sources = [{"title": h.metadata.get("title"), "category": CATEGORY_LABELS.get(h.metadata.get("category", ""), ""),
+                "source": h.metadata.get("source")} for h in hits]
+    live_line = ""
+    if LIVE_PARKING_RE.search(user_texts[-1]):  # "지금 주차장 붐벼요?" → 실시간 주차대수
+        live = await parking_now()
+        if live:
+            live_line = (f"- (실시간 주차현황 {live['at']} 기준) 올림픽공원 {live['lots']} 현재 주차대수 {live['count']:,}대. "
+                         f"전체 주차면수 정보는 없으므로 만차 여부는 단정하지 말 것.")
+            sources.insert(0, {"title": f"실시간 주차대수 {live['count']:,}대 ({live['at']})", "category": "실시간 주차현황",
+                               "source": live["source"]})
+    yield _sse("meta", {"sources": sources})
+
+    # 2) 답변 생성 (스트리밍)
+    ctx = "\n\n".join([live_line] * bool(live_line) + [f"- ({h.metadata.get('source')}) {h.text}" for h in hits]) \
+        or "(관련 자료 없음)"
+    convo = [{"role": "system", "content": CHAT_SYSTEM}] + msgs[:-1] + [
+        {"role": "user", "content": f"[참고 자료]\n{ctx}\n\n[질문]\n{user_texts[-1]}"}]
+    engine, answered = None, ""
+    for provider in settings.llm_provider_order:
+        try:
+            if provider == "groq" and groq.enabled:
+                stream = groq.stream_text(convo, reasoning=settings.groq_reasoning_light)
+            elif provider == "gemini" and gemini.enabled:
+                stream = gemini.stream_text(convo, model=model_of(LIGHT), thinking=settings.thinking_light)
+            else:
+                continue
+            async for piece in stream:
+                answered += piece
+                yield _sse("delta", {"text": piece})
+            if not answered.strip():  # 오류 없이 빈 응답 → 다음 공급자
+                continue
+            engine = provider
+            break
+        except Exception as e:
+            log.warning("챗봇 %s 실패 → 다음 공급자: %s", provider, e)
+            if answered:  # 중간에 끊긴 경우: 이어 붙이지 않고 여기서 마무리
+                engine = provider
+                break
+
+    # 3) 둘 다 실패(또는 키 없음) → 근거 원문
+    if engine is None:
+        engine = "extractive"
+        text = (hits[0].metadata.get("answer") or hits[0].text) if hits else \
+            "죄송합니다. 지금은 답변을 만들 수 없어요. 정확한 내용은 담당 부서 확인이 필요합니다."
+        yield _sse("delta", {"text": text})
+
+    yield _sse("done", {"engine": engine, "handoff": _handoff(user_texts, grounded=bool(hits))})

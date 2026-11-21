@@ -1,0 +1,16 @@
+# --- Web / API ---
+fastapi>=0.115
+uvicorn[standard]>=0.30      # 로컬 실행용 (Vercel 은 자체 런타임 사용)
+
+# --- Agent / LLM ---
+langgraph>=0.6
+google-genai>=1.20
+
+# --- DB: Neon PostgreSQL + pgvector ---
+psycopg[binary]>=3.2
+psycopg-pool>=3.2
+
+# --- Utils ---
+pydantic>=2.7
+python-dotenv>=1.0
+tzdata>=2024.1               # 서버리스 컨테이너에서 Asia/Seoul 타임존 보장
