@@ -763,7 +763,7 @@ function chatBubble(role, text) {
 function chatRender() {
   $('chatBody').innerHTML = '';
   chatBubble('bot', '안녕하세요. 한국체육산업개발 시설 이용, 강좌, 주차, 대관 등 궁금한 점을 물어보세요.');
-  C.history.forEach((m) => chatBubble(m.role, m.content));
+  C.history.forEach((m) => chatBubble(m.role, m.role === 'assistant' ? tidyAnswer(m.content) : m.content));
   $('chatChips').innerHTML = C.history.length ? '' : CHIPS.map((c) => `<button type="button" data-chip="${esc(c)}">${esc(c)}</button>`).join('');
   $('chatChips').querySelectorAll('[data-chip]').forEach((b) => b.addEventListener('click', () => chatSend(b.dataset.chip)));
 }
@@ -776,6 +776,13 @@ $('chatFab').addEventListener('click', () => chatOpen(!$('chatPanel').classList.
 $('chatClose').addEventListener('click', () => chatOpen(false));
 $('chatForm').addEventListener('submit', (e) => { e.preventDefault(); chatSend($('chatInput').value); });
 
+// 챗봇 답변 정리: 마크다운 기호 제거, '- ' 목록은 '• '로, 3줄 이상 빈 줄은 1줄로 (textContent 로만 넣으므로 XSS 걱정 없음)
+function tidyAnswer(t) {
+  return t.replace(/\u202f|\u00a0/g, ' ')
+    .replace(/\*\*(.+?)\*\*/g, '$1').replace(/^#{1,6}\s*/gm, '')
+    .replace(/^\s*[-*]\s+/gm, '• ')
+    .replace(/\n{3,}/g, '\n\n').trim();
+}
 async function chatSend(text) {
   text = (text || '').trim();
   if (!text || C.busy) return;
@@ -785,7 +792,7 @@ async function chatSend(text) {
   let answer = '', sources = [], handoff = null;
   const onEvent = (kind, data) => {
     if (kind === 'meta') sources = data.sources || [];
-    if (kind === 'delta') { answer += data.text; bot.textContent = answer; $('chatBody').scrollTop = $('chatBody').scrollHeight; }
+    if (kind === 'delta') { answer += data.text; bot.textContent = tidyAnswer(answer); $('chatBody').scrollTop = $('chatBody').scrollHeight; }
     if (kind === 'done') handoff = data.handoff;
   };
   try {
