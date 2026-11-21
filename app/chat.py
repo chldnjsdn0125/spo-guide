@@ -22,6 +22,7 @@ from .agent import SYSTEM_GUARD, rule_analysis
 from .config import BOARD_VOC, CATEGORY_LABELS, TIME_RULE, settings, today_line
 from .live import parking_now
 from .llm import gemini, groq
+from .courses import course_overview
 from .rag import answer_hits, expand_query, get_store
 from .router import model_of, LIGHT
 from .safety import mask_pii
@@ -107,11 +108,17 @@ async def chat_stream(messages: list[dict]) -> AsyncIterator[str]:
     try:
         qv = await store.embed_query(expand_query(query))
         th = settings.threshold("rag", qv.backend) * 0.95
-        hits = answer_hits(await store.search(qv, "kb", k=6), th)
+        raw = await store.search(qv, "kb", k=6)
+        hits = answer_hits(raw, th)
+        if not hits:  # 짧은 구어 질문("주차장 몇 시까지?")은 기준에 살짝 못 미침 → 근접한 2건만 '낮은 관련도'로 제공
+            weak = answer_hits(raw, th * 0.96, limit=2)
+            for h in weak:
+                h.metadata["_weak"] = True
+            hits = weak
     except Exception:
         log.exception("챗봇 검색 실패")
     sources = [{"title": h.metadata.get("title"), "category": CATEGORY_LABELS.get(h.metadata.get("category", ""), ""),
-                "source": h.metadata.get("source")} for h in hits]
+                "source": h.metadata.get("source")} for h in hits if not h.metadata.get("_weak")]
     live_line = ""
     if LIVE_PARKING_RE.search(user_texts[-1]):  # "지금 주차장 붐벼요?" → 실시간 주차대수
         live = await parking_now()
@@ -120,10 +127,20 @@ async def chat_stream(messages: list[dict]) -> AsyncIterator[str]:
                          f"전체 주차면수 정보는 없으므로 만차 여부는 단정하지 말 것.")
             sources.insert(0, {"title": f"실시간 주차대수 {live['count']:,}대 ({live['at']})", "category": "실시간 주차현황",
                                "source": live["source"]})
+    course_line = None
+    try:  # "열려 있는 강좌 알려줘" 같은 목록 질문 → 정형 집계 (벡터 검색은 몇 개만 걸림)
+        course_line = await course_overview(user_texts[-1])
+    except Exception:
+        log.exception("강좌 현황 집계 실패")
+    if course_line:  # 집계가 있으면 검색으로 걸린 개별 강좌 몇 개는 빼서 '이것만 운영'으로 오해하지 않게
+        hits = [h for h in hits if h.metadata.get("doc_type") != "course"]
+        keep = {h.metadata.get("title") for h in hits}
+        sources = [x for x in sources if x["title"] in keep or x.get("category") == "실시간 주차현황"]
+        sources.insert(0, {"title": "센터별 강좌 현황 집계", "category": "스포츠센터 강좌", "source": "공공데이터포털 강좌정보"})
     yield _sse("meta", {"sources": sources})
 
     # 2) 답변 생성 (스트리밍)
-    ctx = "\n\n".join([live_line] * bool(live_line) + [f"- ({h.metadata.get('source')}) {h.text}" for h in hits]) \
+    ctx = "\n\n".join([live_line] * bool(live_line) + [course_line] * bool(course_line) + [f"- ({h.metadata.get('source')}){' (관련도 낮음 — 질문과 직접 관련 있을 때만 사용)' if h.metadata.get('_weak') else ''} {h.text}" for h in hits]) \
         or "(관련 자료 없음)"
     in_domain = bool(DOMAIN_RE.search(user_texts[-1]))
     system = CHAT_INTRO + ("" if in_domain else SCOPE_RULE) + CHAT_RULES
