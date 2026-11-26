@@ -11,3 +11,8 @@ data/raw/*
 .DS_Store
 .vercel
 .env*
+
+# 공모전 양식·작성본 (제출 서류는 저장소에 올리지 않음)
+*.docx
+*.hwp
+*.hwpx
