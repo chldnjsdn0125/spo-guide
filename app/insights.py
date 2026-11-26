@@ -183,7 +183,8 @@ async def _faq_draft(c: Cluster, related: list[Hit]) -> dict:
     return out
 
 
-async def faq_suggestions(clusters: list[Cluster], k: int = 5) -> list[dict]:
+async def faq_suggestions(clusters: list[Cluster], k: int = 5, misses: Counter | None = None) -> list[dict]:
+    misses = misses or Counter()
     store = get_store()
     faqs = await store.get("kb", where(category=CATEGORY_FAQ))
     faq_text = " ".join(f"{f.metadata.get('title', '')} {f.metadata.get('answer', '')}" for f in faqs).lower()
@@ -200,11 +201,12 @@ async def faq_suggestions(clusters: list[Cluster], k: int = 5) -> list[dict]:
         if covered:
             continue
         cands.append(c)
-    cands.sort(key=lambda c: (-c.size, -max(c.dates() or [date.min]).toordinal()))
+    # 같은 주제로 챗봇이 못 답한 질문 수도 합산해 우선순위를 매긴다
+    cands.sort(key=lambda c: (-(c.size + misses.get(c.label, 0)), -max(c.dates() or [date.min]).toordinal()))
     async def one(c: Cluster) -> dict:
         qv = await store.embed_query(" ".join(m.metadata.get("title", "") for m in c.members[:4]))
         related = await store.search(qv, "kb", k=3)
-        return {**c.view(), "draft": await _faq_draft(c, related)}
+        return {**c.view(), "chat_misses": misses.get(c.label, 0), "draft": await _faq_draft(c, related)}
     # 초안 생성(LLM)을 동시에 실행 — 순서대로 하면 후보 수만큼 대기 시간이 늘어남
     return list(await asyncio.gather(*(one(c) for c in cands[:k])))
 
@@ -288,7 +290,12 @@ async def build_report() -> dict:
     backend, clusters = await build_clusters()
     today = today_kst()
     all_dates = [d for c in clusters for d in c.dates()]
-    faq = await faq_suggestions(clusters)
+    from .loop import admin_faqs, metrics, miss_topics, miss_counts_by_label
+    misses = await miss_topics(k=20)
+    faq = await faq_suggestions(clusters, misses=miss_counts_by_label(misses))
+    shown = {f["label"] for f in faq}
+    loop = {"metrics": await metrics(), "misses": [m for m in misses if m["label"] not in shown][:5],
+            "admin_faq_count": len(await admin_faqs())}
     courses = await course_recommendations(clusters)
     alerts = await spike_alerts(clusters)
     boards = Counter(m.metadata.get("board") for c in clusters for m in c.members)
@@ -303,6 +310,7 @@ async def build_report() -> dict:
             "by_board": dict(boards),
         },
         "faq_suggestions": faq,
+        "loop": loop,
         "course_recommendations": courses,
         "spike_alerts": alerts,
         "elapsed_ms": round((time.perf_counter() - t0) * 1000),

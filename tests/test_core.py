@@ -185,3 +185,57 @@ def test_site_detection_prefers_specific_center():
     assert site_in("분당올림픽스포츠센터 전화번호") == "분당올림픽스포츠센터"
     assert site_in("올림픽공원스포츠센터 운영시간") == "올림픽공원스포츠센터"
     assert site_in("올림픽공원 몇 시까지") == "올림픽공원"
+
+
+SAMPLE_LOST = """<p>(만남의 광장 안내센터) 습득물 공고</p>
+<table><tr><td>접수일자</td><td>품 명</td><td>수 량</td><td>습득장소</td><td>형상 · 모양 · 색채 · 품질 · 특징 등</td><td>비 고</td></tr>
+<tr><td>2026/ 11/ 9</td><td>가방</td><td>1</td><td>만남의 광장 화장실</td><td>색상, 내용물, 특징 등으로 확인 가능</td><td></td></tr>
+<tr><td>2026/ 11/ 7</td><td>카드지갑</td><td>1</td><td>88잔디마당</td><td>성함으로 확인 가능</td><td></td></tr></table>"""
+
+
+def test_lost_post_parsing_and_answer():
+    """습득물 공고 표 → 물품 단위, 질문한 물품만 골라 안내 (특징은 넘기지 않음)."""
+    import asyncio
+    from app import lost
+    from app.llm import LOCAL_BACKEND
+    from app.rag import Doc, get_store
+
+    rows = lost.parse_post("2026년 11월 9일까지 습득물 현황입니다.", SAMPLE_LOST)
+    assert [(r["date"], r["item"], r["center"]) for r in rows] == [
+        ("2026-11-09", "가방", "만남의 광장"), ("2026-11-07", "카드지갑", "만남의 광장")]
+    assert all("특징" not in str(r) and "성함" not in str(r) for r in rows)
+
+    async def go(q):
+        store = get_store()
+        await store.reset(kinds=(lost.KIND,))
+        await store.upsert(lost.KIND, [Doc(f"L{i}", r["item"], {**r, "fetched_at": "2026-11-10"}) for i, r in enumerate(rows)],
+                           LOCAL_BACKEND)
+        return await lost.lost_info(q)
+    from unittest.mock import patch
+    from datetime import date
+    with patch("app.lost.today_kst", return_value=date(2026, 11, 12)):
+        line, _ = asyncio.run(go("어제 올림픽공원에서 지갑 잃어버렸어요"))
+        assert "카드지갑" in line and "가방 1개" not in line and "02-2180-3566" in line
+        line, _ = asyncio.run(go("우산 두고 왔어요"))
+        assert "'우산' 관련 습득물 없음" in line
+        assert "031-790-8881" in asyncio.run(go("미사경정공원에서 분실했어요"))[0]
+    assert asyncio.run(lost.lost_info("수영 강좌 알려줘")) is None
+
+
+def test_lost_asked_day_newer_than_posts():
+    import asyncio
+    from datetime import date
+    from unittest.mock import patch
+    from app import lost
+    from app.llm import LOCAL_BACKEND
+    from app.rag import Doc, get_store
+    rows = lost.parse_post("t", SAMPLE_LOST)
+
+    async def go(q):
+        store = get_store()
+        await store.reset(kinds=(lost.KIND,))
+        await store.upsert(lost.KIND, [Doc(f"L{i}", r["item"], {**r, "fetched_at": "2026-11-26"}) for i, r in enumerate(rows)], LOCAL_BACKEND)
+        return (await lost.lost_info(q))[0]
+    with patch("app.lost.today_kst", return_value=date(2026, 11, 26)):
+        assert "아직 공고되지 않음" in asyncio.run(go("어제 가방 잃어버렸어요"))
+        assert "아직 공고되지 않음" not in asyncio.run(go("11월 8일에 가방 잃어버렸어요"))

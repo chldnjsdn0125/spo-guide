@@ -13,6 +13,8 @@ CLI 디버깅:  python -m app.rag "주차 요금이 얼마예요?" [--category f
 """
 from __future__ import annotations
 
+from collections import defaultdict
+
 import asyncio
 import json
 import logging
@@ -186,6 +188,7 @@ class BaseStore:
     async def get_by_id(self, kind: str, doc_id: str) -> Hit | None: raise NotImplementedError
     async def get_with_vectors(self, kind: str) -> tuple[str, list[Hit], list[list[float]]]: raise NotImplementedError
     async def patch_metadata(self, kind: str, doc_id: str, patch: dict) -> dict | None: raise NotImplementedError
+    async def delete_docs(self, kind: str, ids: list[str]) -> None: raise NotImplementedError
     async def increment_likes(self, doc_id: str, board: str, open_status: str, next_status: str,
                               goal: int = 30) -> dict | None: raise NotImplementedError
     async def rate_hit(self, key: str, window_sec: int) -> int: raise NotImplementedError
@@ -234,6 +237,11 @@ class PgStore(BaseStore):
         for k, n in await self.db.fetch("SELECT kind, count(*) FROM documents GROUP BY 1"):
             out[f"{k}__documents"] = int(n)
         return out
+
+    async def delete_docs(self, kind, ids):
+        if ids:
+            await self.db.fetch("DELETE FROM documents WHERE kind = %s AND id = ANY(%s)", (kind, list(ids)))
+            self._invalidate_counts()
 
     async def reset(self, kinds=KINDS):
         await self.db.fetch("DELETE FROM documents WHERE kind = ANY(%s)", (list(kinds),))
@@ -356,7 +364,7 @@ class MemoryStore(BaseStore):
 
     def __init__(self) -> None:
         super().__init__()
-        self.docs: dict[str, dict[str, Doc]] = {k: {} for k in KINDS}
+        self.docs: dict[str, dict[str, Doc]] = defaultdict(dict, {k: {} for k in KINDS})
         self.vecs: dict[tuple[str, str], dict[str, list[float]]] = {}
         self._lock = asyncio.Lock()
         self._rates: dict[str, tuple[float, int]] = {}
@@ -372,6 +380,13 @@ class MemoryStore(BaseStore):
         out = {f"{k}__{b}": len(v) for (k, b), v in sorted(self.vecs.items())}
         out.update({f"{k}__documents": len(v) for k, v in self.docs.items() if v})
         return out
+
+    async def delete_docs(self, kind, ids):
+        for i in ids:
+            self.docs[kind].pop(i, None)
+            for key in [key for key in self.vecs if key[0] == kind]:
+                self.vecs[key].pop(i, None)
+        self._invalidate_counts()
 
     async def reset(self, kinds=KINDS):
         for k in kinds:

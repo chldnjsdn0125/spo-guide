@@ -360,6 +360,32 @@ async def chat(req: ChatReq, request: Request):
                              headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
+@app.get("/api/cron/lost")
+async def cron_lost(request: Request):
+    """유실물 공고 갱신 (Vercel Cron 하루 1회). CRON_SECRET 이 맞거나 관리자 토큰이 있을 때만 실행."""
+    auth = request.headers.get("authorization", "")
+    ok = bool(settings.cron_secret) and hmac.compare_digest(auth, f"Bearer {settings.cron_secret}")
+    if not ok and not is_admin(request):
+        raise HTTPException(401, "권한이 없습니다")
+    from .lost import refresh
+    return await refresh()
+
+
+class FeedbackReq(BaseModel):
+    kind: str = Field(..., max_length=30)
+
+
+@app.post("/api/feedback")
+async def feedback(req: FeedbackReq, request: Request):
+    """자동 응답 효과 지표: 챗봇 '도움이 됐어요' / 작성 도우미 '해결됐어요' / 민원 연결 클릭. 내용은 저장하지 않고 수만 센다."""
+    from .loop import FEEDBACK_KINDS, bump
+    await rate_limit(request, "feedback")
+    if req.kind not in FEEDBACK_KINDS:
+        raise HTTPException(422, "알 수 없는 피드백입니다")
+    await bump(req.kind)
+    return {"ok": True}
+
+
 # ─────────────────────────── 관리자 ───────────────────────────
 class AdminLoginReq(BaseModel):
     password: str = Field(..., min_length=1, max_length=100)
@@ -384,6 +410,35 @@ async def admin_login(req: AdminLoginReq, request: Request):
 async def insights(request: Request):
     require_admin(request)
     return await build_report()
+
+
+class FaqApproveReq(BaseModel):
+    question: str = Field(..., min_length=4, max_length=300)
+    answer: str = Field(..., min_length=10, max_length=1500)
+    topic: str | None = Field(None, max_length=40)
+    miss_ids: list[str] = Field(default_factory=list, max_length=200)
+
+
+class FaqDraftReq(BaseModel):
+    questions: list[str] = Field(..., min_length=1, max_length=6)
+
+
+@app.post("/api/admin/faq")
+async def admin_faq_approve(req: FaqApproveReq, request: Request):
+    """담당자가 확정한 FAQ 를 챗봇 지식베이스에 즉시 반영 (선순환 ④)."""
+    require_admin(request)
+    from .loop import approve_faq
+    try:
+        return await approve_faq(req.question, req.answer, req.topic or "", req.miss_ids)
+    except RuntimeError as e:
+        raise HTTPException(503, str(e))
+
+
+@app.post("/api/admin/faq/draft")
+async def admin_faq_draft(req: FaqDraftReq, request: Request):
+    require_admin(request)
+    from .loop import draft_from_questions
+    return await draft_from_questions([q[:300] for q in req.questions])
 
 
 @app.get("/api/admin/posts")

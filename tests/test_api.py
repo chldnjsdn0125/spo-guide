@@ -234,3 +234,49 @@ def test_security_headers_present(client):
     r = client.get("/api/meta")
     assert r.headers["X-Frame-Options"] == "DENY"
     assert "frame-ancestors 'none'" in r.headers["Content-Security-Policy"]
+
+
+def test_feedback_counts_only_known_kinds(client):
+    assert client.post("/api/feedback", json={"kind": "chat_helpful"}).json()["ok"]
+    assert client.post("/api/feedback", json={"kind": "faq_approved"}).status_code == 422  # 화면에서 올릴 수 없는 지표
+
+
+def test_loop_unanswered_question_becomes_faq_and_is_searchable(client):
+    """선순환: 못 답한 질문 저장 → 인사이트에 표시 → 담당자 승인 → 지식베이스 검색에 바로 걸림."""
+    import asyncio
+    from app.loop import MISS_KIND, save_miss
+    from app.rag import get_store
+
+    async def go():
+        await save_miss("샤워실 드라이기 사용 시간 제한 있나요? 010-1234-5678")
+        return await get_store().get(MISS_KIND)
+    misses = asyncio.run(go())
+    assert misses and "010-1234-5678" not in misses[-1].text  # 개인정보는 가려서 저장
+
+    h = admin_headers(client)
+    rep = client.get("/api/insights", headers=h).json()
+    assert {"chat_answered", "chat_unanswered", "self_resolved"} <= set(rep["loop"]["metrics"])
+    miss = next(m for t in [rep["loop"]["misses"]] for m in t if any("드라이기" in e for e in m["examples"]))
+
+    assert client.post("/api/admin/faq", json={"question": "드라이기 시간", "answer": "관리자만 등록할 수 있어야 합니다."}).status_code == 401
+    res = client.post("/api/admin/faq", headers=h, json={
+        "question": "샤워실 드라이기 사용 시간 제한이 있나요?",
+        "answer": "샤워실 드라이기는 1인 5분 이내로 사용해 주세요. 혼잡 시간대에는 양보 부탁드립니다.",
+        "topic": miss["label"], "miss_ids": miss["ids"]}).json()
+    assert res["id"].startswith("FAQADM")
+
+    async def after():
+        store = get_store()
+        qv = await store.embed_query("샤워실 드라이기 사용 시간")
+        return await store.search(qv, "kb", k=3), await store.get(MISS_KIND)
+    hits, left = asyncio.run(after())
+    assert any(x.id == res["id"] for x in hits)                  # 다음 질문부터 근거로 검색됨
+    assert not any(x.id in miss["ids"] for x in left)            # 해결된 미응답 질문은 목록에서 내려감
+    assert client.get("/api/insights", headers=h).json()["loop"]["admin_faq_count"] >= 1
+
+
+def test_cron_lost_requires_secret_or_admin(client):
+    assert client.get("/api/cron/lost").status_code == 401
+    assert client.get("/api/cron/lost", headers={"Authorization": "Bearer guess"}).status_code == 401
+    # 관리자는 수동 실행 가능 (테스트 환경엔 키가 없어 받지 않고 끝남)
+    assert client.get("/api/cron/lost", headers=admin_headers(client)).json()["ok"] is False

@@ -31,6 +31,7 @@ LIMITS = {
     "submit": (5, 600),
     "empathize": (30, 600),
     "verify": (10, 600),
+    "feedback": (30, 600),
     "admin_login": (5, 600),
 }
 FAIL_CLOSED = {"chat", "analyze"}  # 외부 AI 를 호출하는 구분

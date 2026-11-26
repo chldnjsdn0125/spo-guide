@@ -21,7 +21,8 @@ from typing import AsyncIterator
 from .agent import SYSTEM_GUARD, rule_analysis
 from .config import BOARD_VOC, CATEGORY_LABELS, TIME_RULE, settings, today_line
 from .live import parking_now, weather_now
-from .facility_info import facility_info
+from .facility_info import INFO, facility_info
+from .lost import lost_info
 from .places import location_info, site_in
 from .llm import gemini, groq
 from .courses import course_overview
@@ -41,6 +42,8 @@ SCOPE_RULE = """- 먼저 질문이 안내 범위인지 판단한다. 범위: 올
   범위 밖 질문(시설 방문과 관계없는 일반 상식·시세·다른 기관 등)이면 "죄송하지만 이 챗봇은 한국체육산업개발 시설 이용 안내만 도와드릴 수 있어요."라고만 답하고, 민원 문의를 권하지 않는다.
 """
 CHAT_RULES = """- 질문에는 [참고 자료]에 있는 내용만으로 답한다. 자료에 없는 시간·요금·규정은 절대 지어내지 않는다.
+- 전화번호·주소·URL은 [참고 자료]에 적힌 것만 그대로 쓴다. 자료에 없으면 번호를 만들지 말고 쓰지 않는다.
+- [유실물 안내]가 있으면: 비슷한 습득물이 있으면 접수일·품명·습득장소와 보관 안내센터 전화번호를 하나씩 먼저 알려 준다. '습득물 없음'이면 최근 공고에는 없다고 분명히 말하고 안내센터 문의를 권한다. 공고 기준일을 함께 밝힌다. 자료에 없는 메뉴 경로나 다른 전화번호는 덧붙이지 않는다.
 - 자료로 답했으면 '담당 부서 확인이 필요합니다'·'민원으로 문의' 문장을 붙이지 않는다. 필요하면 마지막에 문의 전화번호만 한 줄 덧붙인다.
 - 시설·이용 관련 질문인데 자료로 답할 수 없으면 "정확한 내용은 담당 부서 확인이 필요합니다. 민원으로 문의해 주시면 답변드립니다."라고 안내한다.
 - 요일·시간·요금·인원·날짜 같은 숫자 정보는 [참고 자료]에 적힌 그대로 옮긴다. 바꿔 말하거나 요약하지 않는다(예: '월·수·금'을 '매일'로 쓰지 않음).
@@ -89,6 +92,8 @@ def _clean(messages: list[dict]) -> list[dict]:
         out.append({"role": role, "content": text})
     return out
 
+
+NO_ANSWER_RE = re.compile(r"담당 부서 확인|확인이 필요|확인되지 않|포함되어 있지 않|자료에(는)? (없|나와 있지)|정보가 없|알 수 없|찾지 못")
 
 # 서비스 관련 질문인지 (범위 밖 질문 — 날씨 등 — 에는 민원 접수를 권하지 않기 위함)
 DOMAIN_RE = re.compile(r"공원|센터|스포츠|수영|강좌|강습|수강|회원|주차|대관|예약|요금|환불|시설|샤워|탈의|사물함|"
@@ -166,6 +171,17 @@ async def chat_stream(messages: list[dict]) -> AsyncIterator[str]:
     if info:  # 운영시간·휴관·전화·등록 일정 → 확인된 이용안내 + 오늘 휴관 여부(서버 계산)
         live_line = (live_line + "\n" if live_line else "") + info[0]
         sources = info[1] + sources
+    elif (site := site_in(user_texts[-1])) and site in INFO:  # 다른 질문이라도 연락처는 확인된 번호만 쓰도록
+        contact = f"[연락처] {site} 전화 {INFO[site]['phone']} · 안내 {INFO[site]['url']}"
+        live_line = (live_line + "\n" if live_line else "") + contact
+    try:  # "어제 가방 잃어버렸어요" → 하루 1회 받아 둔 습득물 공고에서 찾기 (질문 때 외부 API 호출 없음)
+        lost = await lost_info(user_texts[-1])
+    except Exception:
+        log.exception("유실물 조회 실패")
+        lost = None
+    if lost:
+        live_line = (live_line + "\n" if live_line else "") + lost[0]
+        sources = lost[1] + sources
     course_line = None
     try:  # "열려 있는 강좌 알려줘" 같은 목록 질문 → 정형 집계 (벡터 검색은 몇 개만 걸림)
         course_line = await course_overview(user_texts[-1])
@@ -214,4 +230,14 @@ async def chat_stream(messages: list[dict]) -> AsyncIterator[str]:
             "죄송합니다. 지금은 답변을 만들 수 없어요. 정확한 내용은 담당 부서 확인이 필요합니다."
         yield _sse("delta", {"text": text})
 
-    yield _sse("done", {"engine": engine, "handoff": _handoff(user_texts, grounded=bool(hits or live_line or course_line))})
+    # 근거 자료가 붙었어도 답변이 '확인 필요'로 끝났으면 못 답한 것으로 본다 (지표·FAQ 후보·민원 연결)
+    grounded = bool(hits or live_line or course_line) and not NO_ANSWER_RE.search(answered)
+    # 선순환 지표: 자료로 답한 질문 / 서비스 관련인데 못 답한 질문(→ FAQ 후보로 저장)
+    from .loop import bump, save_miss
+    last = user_texts[-1]
+    if grounded:
+        await bump("chat_answered")
+    elif DOMAIN_RE.search(last) and not WEATHER_RE.search(last):
+        await bump("chat_unanswered")
+        await save_miss(last)
+    yield _sse("done", {"engine": engine, "handoff": _handoff(user_texts, grounded=grounded)})

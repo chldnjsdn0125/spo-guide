@@ -149,6 +149,9 @@ class Settings:
     db_insert_batch: int = int(_f("DB_INSERT_BATCH", 100))  # 한 INSERT 문에 넣는 행 수 (벡터 1행 ≈ 7KB)
     # 실시간 주차현황 API (기관 홈페이지에 공개된 키: https://www.ksponco.or.kr/pubData/64)
     parking_api_key: str = _s("PARKING_API_KEY", "PARKING21803504")
+    # 유실물(문화공공데이터광장 KSClost) — 하루 1회 Cron 으로 받아 DB 에 저장
+    lost_api_key: str = _s("LOST_API_KEY")
+    cron_secret: str = _s("CRON_SECRET")  # Vercel Cron 이 Authorization: Bearer 로 보내는 값
     live_parking: bool = _s("LIVE_PARKING", "on").lower() not in ("off", "0", "false")
     live_weather: bool = _s("LIVE_WEATHER", "on").lower() not in ("off", "0", "false")
     # 관리자 로그인 비밀번호 (비우면 관리자 기능 비활성) · 요청 횟수 제한

@@ -21,6 +21,8 @@ os.environ["GROQ_API_KEY"] = ""          # 테스트는 실제 Groq 호출도 �
 os.environ["LLM_PROVIDER_ORDER"] = ""
 os.environ["LIVE_WEATHER"] = "off"       # 테스트는 날씨 API 를 호출하지 않음
 os.environ["LIVE_PARKING"] = "off"       # 테스트는 실시간 API 를 호출하지 않음
+os.environ["LOST_API_KEY"] = ""          # 테스트는 유실물 API 를 호출하지 않음
+os.environ["CRON_SECRET"] = ""
 os.environ["RATE_LIMIT"] = "off"         # 횟수 제한은 전용 테스트에서만 켬
 os.environ["ADMIN_PASSWORD"] = "test-admin-pw"
 

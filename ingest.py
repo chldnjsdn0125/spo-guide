@@ -611,6 +611,11 @@ async def run(source: str = "all", reset: bool = False, backend: str = "auto", d
     elif backend == "gemini":
         print("⚠ GEMINI_API_KEY 가 없어 local 백엔드만 적재합니다.")
 
+    from app.loop import admin_faqs
+    kept = await admin_faqs()  # 담당자가 승인한 FAQ 는 공공데이터 재적재와 무관하게 유지
+    if kept:
+        kb = list(kb) + kept
+        print(f"▶ 담당자 승인 FAQ {len(kept)}건 함께 적재")
     print(f"▶ 임베딩·적재 (backends={backends})")
     for b in backends:
         try:

@@ -48,5 +48,11 @@
         }
       ]
     }
+  ],
+  "crons": [
+    {
+      "path": "/api/cron/lost",
+      "schedule": "0 21 * * *"
+    }
   ]
 }
