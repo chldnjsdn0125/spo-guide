@@ -55,7 +55,7 @@ uvicorn app.main:app --reload --port 7860   # → http://localhost:7860
 | POST | `/api/submit` | 등록 (서버 재마스킹 · 분류 검증 · 담당부서 배정 · 조회 비밀번호 해시 저장) |
 | GET | `/api/posts?board=policy\|program\|voc` | 게시판 목록 (단계별 건수·필터·정렬). 고객의 소리는 본문 제외, 비밀글은 제목도 가림 |
 | GET | `/api/posts/{id}` | 상세 (고객의 소리 비밀글은 403) |
-| POST | `/api/posts/{id}/verify` | 내 글 조회: 접수번호 + 비밀번호 |
+| POST | `/api/posts/{id}/verify` | 비밀글 확인: 비밀번호 |
 | POST | `/api/posts/{id}/empathize` | 정책제안 추천 (30명 도달 시 '숙성중') |
 | POST | `/api/chat` | 이용 안내 챗봇 (SSE 스트리밍: meta → delta… → done). 대화 기록은 브라우저가 보관 |
 | GET | `/api/insights` | 관리자 리포트 3종 |

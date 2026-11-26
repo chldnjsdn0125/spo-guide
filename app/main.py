@@ -1,11 +1,11 @@
-"""FastAPI 서버: 시연용 UI + 코파일럿 / 등록 / 게시판 조회 / 내 글 조회 / 공감 / 인사이트 API.
+"""FastAPI 서버: 시연용 UI + 코파일럿 / 등록 / 게시판 조회 / 비밀글 확인 / 공감 / 인사이트 API.
 
     uvicorn app.main:app --reload --port 7860
 
 공개 범위 (실제 누리집 운영 방식 반영)
 - 정책제안·프로그램운영제안: 목록·본문 공개
 - 고객의 소리: 목록에는 제목·분류·분야·상태만. 비밀글은 제목도 가림. 본문은 비밀글이 아닐 때만 공개
-- 내 글 조회: 접수번호 + 비밀번호 (실제 본인인증을 흉내 내지 않음 — 시연에서 실제 개인정보를 받지 않기 위함)
+- 비밀글 조회: 목록에서 글을 누르고 비밀번호 입력 (실제 본인인증을 흉내 내지 않음 — 시연에서 실제 개인정보를 받지 않기 위함)
 """
 from __future__ import annotations
 
@@ -281,14 +281,14 @@ async def list_posts(board: str = "policy", page: int = 1, size: int = 9, sort: 
 async def get_post(pid: str):
     h = await _get_post(pid)
     if h.metadata.get("board") == BOARD_VOC and h.metadata.get("secret"):
-        raise HTTPException(403, "비밀글입니다. 작성자는 '내 글 조회'에서 접수번호와 비밀번호로 확인할 수 있습니다.")
+        raise HTTPException(403, "비밀글입니다. 작성 시 입력한 비밀번호로 확인할 수 있습니다.")
     return _detail(h)
 
 
 @app.post("/api/posts/{pid}/verify")
 async def verify_post(pid: str, req: PasswordReq, request: Request):
     await rate_limit(request, "verify")
-    """내 글 조회: 접수번호 + 비밀번호 (비밀글 포함 본문·담당부서·답변 확인)."""
+    """비밀글 확인: 비밀번호 (비밀글 포함 본문·담당부서·답변 확인)."""
     h = await _get_post(pid)
     m = h.metadata
     if not m.get("pw_hash"):

@@ -182,7 +182,7 @@ class BaseStore:
     async def upsert(self, kind: str, docs: list[Doc], backend: str, batch: int = 100,
                      skip_existing: bool = False) -> int: raise NotImplementedError
     async def search(self, qv: QueryVector, kind: str = "kb", where_: dict | None = None, k: int = 5) -> list[Hit]: raise NotImplementedError
-    async def get(self, kind: str, where_: dict | None = None, limit: int = 1000) -> list[Hit]: raise NotImplementedError
+    async def get(self, kind: str, where_: dict | None = None, limit: int = 20000) -> list[Hit]: raise NotImplementedError
     async def get_by_id(self, kind: str, doc_id: str) -> Hit | None: raise NotImplementedError
     async def get_with_vectors(self, kind: str) -> tuple[str, list[Hit], list[list[float]]]: raise NotImplementedError
     async def patch_metadata(self, kind: str, doc_id: str, patch: dict) -> dict | None: raise NotImplementedError
@@ -275,7 +275,7 @@ class PgStore(BaseStore):
             return []
         return [Hit(i, t, m or {}, float(s)) for i, t, m, s in rows]
 
-    async def get(self, kind, where_=None, limit=1000):
+    async def get(self, kind, where_=None, limit=20000):
         fsql, fparams = _filter_sql(where_)
         rows = await self.db.fetch(f"SELECT d.id, d.text, d.metadata FROM documents d WHERE d.kind = %s{fsql} "
                                    "ORDER BY d.id LIMIT %s", (kind, *fparams, limit))
@@ -390,7 +390,7 @@ class MemoryStore(BaseStore):
         scored.sort(key=lambda x: -x[0])
         return [Hit(d.id, d.text, dict(d.metadata), s) for s, d in scored[:k]]
 
-    async def get(self, kind, where_=None, limit=1000):
+    async def get(self, kind, where_=None, limit=20000):
         docs = sorted((d for d in self.docs[kind].values() if _match(d.metadata, where_)), key=lambda d: d.id)
         return [Hit(d.id, d.text, dict(d.metadata), 0.0) for d in docs[:limit]]
 

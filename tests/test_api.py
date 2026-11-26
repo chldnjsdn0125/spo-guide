@@ -1,4 +1,4 @@
-"""API 테스트: 공개 범위 · 내 글 조회 · 추천 · 통합 입구 (API 키 불필요)."""
+"""API 테스트: 공개 범위 · 비밀글 확인 · 추천 · 통합 입구 (API 키 불필요)."""
 from __future__ import annotations
 
 import pytest

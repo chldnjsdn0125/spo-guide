@@ -197,6 +197,8 @@ select.inp { width:auto; min-width:20rem; }
 .msg .hand p { margin:0 0 .8rem; font-size:1.4rem; }
 .chat_chips { display:flex; flex-wrap:wrap; gap:.6rem; padding:0 1.6rem 1rem; background:#f6f8fc; }
 .chat_chips button { border:1px solid var(--line); background:#fff; border-radius:2rem; padding:.6rem 1.2rem; font-size:1.35rem; }
+.ai_note { font-size:1.2rem; color:#6b7280; line-height:1.5; padding:.8rem 1.6rem; margin:0; background:#f6f8fc; }
+.helper .ai_note { background:none; padding:1rem 0 0; }
 .chat_form { display:flex; gap:.8rem; padding:1.2rem; border-top:1px solid var(--line2); }
 .chat_form input { flex:1; height:4.4rem; border:1px solid var(--line); border-radius:2.2rem; padding:0 1.6rem; font-size:1.5rem; }
 .chat_form button { height:4.4rem; padding:0 1.8rem; border-radius:2.2rem; background:var(--primary); color:#fff; font-size:1.5rem; }
@@ -228,7 +230,6 @@ select.inp { width:auto; min-width:20rem; }
       <a href="#/policy" data-sec="policy">정책제안</a>
       <a href="#/program" data-sec="program">프로그램운영제안</a>
       <a href="#/voc" data-sec="voc">고객의 소리</a>
-      <a href="#/my" data-sec="my">내 글 조회</a>
       <a href="#/admin" data-sec="admin">관리자</a>
     </nav>
   </div>
@@ -251,7 +252,6 @@ select.inp { width:auto; min-width:20rem; }
     <div class="group">나의 참여</div>
     <ul>
       <li data-sec="write"><a href="#/write">민원·제안 쓰기</a></li>
-      <li data-sec="my"><a href="#/my">내 글 조회</a></li>
     </ul>
     <div class="group">관리자</div>
     <ul>
@@ -278,6 +278,7 @@ select.inp { width:auto; min-width:20rem; }
     <button id="chatClose" aria-label="챗봇 닫기">×</button></div>
   <div class="chat_body" id="chatBody" aria-live="polite"></div>
   <div class="chat_chips" id="chatChips"></div>
+  <p class="ai_note">AI가 공공데이터를 근거로 만든 참고용 안내입니다. 요금·일정은 공식 누리집에서 한 번 더 확인해 주세요. 이름·연락처 같은 개인정보는 입력하지 마세요.</p>
   <form class="chat_form" id="chatForm"><input id="chatInput" maxlength="300" placeholder="질문을 입력하세요" aria-label="질문 입력" autocomplete="off"><button id="chatSend">전송</button></form>
 </section>
 
@@ -342,7 +343,7 @@ async function render() {
     if (['policy', 'program', 'voc'].includes(r.sec) && !r.arg) { setFrame(r.sec, BOARD[r.sec], [GROUP[r.sec], BOARD[r.sec]]); await viewList(r.sec, r.q); }
     else if (r.sec === 'write') { const b = r.arg && BOARD[r.arg] ? r.arg : null; setFrame(b || 'write', b ? BOARD[b] : '민원·제안 쓰기', b ? [GROUP[b], BOARD[b], '글쓰기'] : ['나의 참여', '민원·제안 쓰기']); viewWrite(b, r.q); }
     else if (r.sec === 'post' && r.arg) { await viewPost(r.arg); }
-    else if (r.sec === 'my') { setFrame('my', '내 글 조회', ['나의 참여', '내 글 조회']); viewMy(r.q); }
+    else if (r.sec === 'my') go(r.q.id ? '#/post/' + encodeURIComponent(r.q.id) : '#/voc');  // 예전 '내 글 조회' 링크 호환
     else if (r.sec === 'admin') { setFrame('admin', '민원·제안 인사이트', ['관리자']); await viewAdmin(); }
     else go('#/policy');
   } catch (e) { v.innerHTML = `<div class="empty">${esc(e.message)}</div>`; }
@@ -417,6 +418,11 @@ async function viewPost(id) {
   } catch (e) {
     if (e.status !== 403) throw e;
     setFrame('voc', '고객의 소리', ['고객광장', '고객의 소리']);
+    const just = S.justPosted; S.justPosted = null;  // 방금 등록한 글은 입력한 비밀번호로 바로 열기
+    if (just && just.id === id) {
+      try { const d = await api(`/api/posts/${encodeURIComponent(id)}/verify`, { method: 'POST', body: JSON.stringify({ password: just.pw }) }); $('view').innerHTML = postDetail(d); bindDetail(d); return; }
+      catch {}
+    }
     $('view').innerHTML = `<div class="pw_form"><p>🔒 비밀글입니다. 작성 시 입력한 비밀번호를 입력해 주세요.</p>
       <form class="row" id="pwForm"><input type="password" class="inp" name="pw" placeholder="비밀번호" aria-label="비밀번호"><button class="btn navy">확인</button></form>
       <p class="hint" id="pwMsg"></p><div class="btn_area" style="justify-content:center"><a class="btn" href="#/voc">목록</a></div></div>`;
@@ -487,11 +493,11 @@ function viewWrite(code, q) {
         <div class="form_row"><label class="req" for="fBody">내용</label><div><textarea id="fBody" class="inp" maxlength="4000">${esc(S.draft.body)}</textarea></div></div>
         <div id="boardFields"></div>
         <div class="form_row"><label for="fAuthor">작성자</label><div><input id="fAuthor" class="inp" maxlength="20" style="max-width:24rem"></div></div>
-        <div class="form_row"><label class="req" for="fPw">비밀번호</label><div><input id="fPw" type="password" class="inp" maxlength="20" style="max-width:24rem"><span class="hint">글 조회 시 필요합니다 (4~20자)</span></div></div>
+        <div class="form_row"><label class="req" for="fPw">비밀번호</label><div><input id="fPw" type="password" class="inp" maxlength="20" style="max-width:24rem"><span class="hint">비밀글 확인·본인 확인에 필요합니다 (4~20자)</span></div></div>
       </div>
       <div class="btn_area"><a class="btn" href="#/${code || 'policy'}">취소</a><button class="btn primary" type="submit">등록</button></div>
     </form>
-    <aside class="helper" aria-live="polite"><div class="head"><span class="dot"></span>작성 도우미</div><div id="helper"><div class="box hint">제목과 내용을 입력하면 관련 안내를 찾아 드립니다.</div></div></aside></div>`;
+    <aside class="helper" aria-live="polite"><div class="head"><span class="dot"></span>작성 도우미</div><div id="helper"><div class="box hint">제목과 내용을 입력하면 관련 안내를 찾아 드립니다.</div></div><p class="ai_note">AI가 만든 참고용 안내입니다. 개인정보는 가린 뒤 AI에 전달되며, 게시판·담당 부서는 담당자가 최종 확인합니다.</p></aside></div>`;
   renderBoardFields();
   ['fTitle', 'fBody'].forEach((id) => $(id).addEventListener('input', () => { S.draft = { title: $('fTitle').value, body: $('fBody').value }; schedule(); }));
   $('writeForm').addEventListener('submit', (e) => { e.preventDefault(); confirmSubmit(); });
@@ -648,30 +654,13 @@ async function confirmSubmit() {
     e.target.disabled = true;
     try {
       const res = await api('/api/submit', { method: 'POST', body: JSON.stringify(b) });
-      store.set('sg_mine', [{ id: res.id, board: res.board, title: S.last?.masked?.title || b.title, at: new Date().toISOString().slice(0, 10) }, ...store.get('sg_mine', [])].slice(0, 20));
+      S.justPosted = { id: res.id, pw: b.password };
       S.draft = { title: '', body: '' };
       modal(`<h3>접수되었습니다</h3><dl><dt>접수번호</dt><dd><b>${esc(res.id)}</b></dd><dt>게시판</dt><dd>${esc(res.board)}</dd><dt>담당</dt><dd>${esc(res.dept)}</dd></dl>
-        <p class="hint" style="margin-top:2rem">접수번호와 비밀번호로 처리 상황을 확인하실 수 있습니다.</p>
-        <div class="btn_area"><button class="btn" data-close>닫기</button><a class="btn primary" href="#/my?id=${encodeURIComponent(res.id)}" data-close>내 글 조회</a></div>`);
+        <p class="hint" style="margin-top:2rem">${res.board === '고객의 소리' ? '처리 상황은 고객의 소리 목록에서 내 글을 누르고 비밀번호를 입력하면 확인할 수 있습니다.' : '처리 상황은 게시판 목록에서 내 글을 눌러 확인할 수 있습니다.'}</p>
+        <div class="btn_area"><button class="btn" data-close>닫기</button><a class="btn primary" href="#/post/${encodeURIComponent(res.id)}" data-close>등록한 글 보기</a></div>`);
       go('#/' + CODE[res.board]);
     } catch (er) { e.target.disabled = false; toast(er.message); }
-  });
-}
-
-// ───────────────────────── 내 글 조회 ─────────────────────────
-function viewMy(q) {
-  const mine = store.get('sg_mine', []);
-  $('view').innerHTML = `<div class="pw_form" style="margin-top:2rem"><p>등록 시 받은 접수번호와 비밀번호를 입력해 주세요.</p>
-    <form id="myForm"><div class="row"><input class="inp" name="id" placeholder="접수번호" value="${esc(q.id || '')}" aria-label="접수번호"></div>
-    <div class="row"><input class="inp" type="password" name="pw" placeholder="비밀번호" aria-label="비밀번호"><button class="btn navy">조회</button></div></form>
-    <p class="hint" id="myMsg"></p>
-    ${mine.length ? `<div style="text-align:left;margin-top:3rem"><b>최근 등록한 글</b>${mine.map((m) => `<div class="mini"><a href="#/my?id=${encodeURIComponent(m.id)}">${esc(m.id)}</a> <span class="hint">${esc(m.board)} · ${esc(m.at)}</span><br>${esc(m.title)}</div>`).join('')}</div>` : ''}</div>
-    <div id="myResult"></div>`;
-  $('myForm').addEventListener('submit', async (e) => {
-    e.preventDefault(); const f = new FormData(e.target);
-    try { const d = await api(`/api/posts/${encodeURIComponent(f.get('id').trim())}/verify`, { method: 'POST', body: JSON.stringify({ password: f.get('pw') }) });
-      $('myMsg').textContent = ''; $('myResult').innerHTML = postDetail(d); bindDetail(d); }
-    catch (er) { $('myMsg').textContent = er.message; $('myResult').innerHTML = ''; }
   });
 }
 
