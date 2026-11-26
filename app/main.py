@@ -30,7 +30,7 @@ from pydantic import BaseModel, Field
 from .agent import AUTO, run_copilot
 from .config import (BASE_DIR, BOARD_BY_CODE, BOARD_NAMES, BOARD_POLICY, BOARD_PROGRAM, BOARD_VOC, BOARDS,
                      POLICY_FIELDS, PROGRAM_FACILITIES, SITE_NAMES, VOC_FIELDS, VOC_TYPES, settings, today_kst)
-from .guard import check_password, client_id, issue_token, rate_limit, require_admin
+from .guard import check_password, client_id, is_admin, issue_token, pw_failed, pw_locked, rate_limit, require_admin
 from .insights import build_report
 from .llm import LOCAL_BACKEND, gemini
 from .rag import Doc, Hit, get_store, where
@@ -72,7 +72,29 @@ async def lifespan(_: FastAPI):
     yield
 
 
-app = FastAPI(title="Spo-Guide API", version="0.4.0", lifespan=lifespan)
+PROD = bool(os.getenv("VERCEL"))
+# 운영에서는 API 문서(/docs, /openapi.json)를 끈다 — 관리자 API 구조 노출 방지
+app = FastAPI(title="Spo-Guide API", version="0.4.0", lifespan=lifespan,
+              docs_url=None if PROD else "/docs", redoc_url=None, openapi_url=None if PROD else "/openapi.json")
+
+# 보안 헤더 (Vercel 에서는 vercel.json 이 붙임 — 로컬·기타 환경용)
+SECURITY_HEADERS = {
+    "Content-Security-Policy": ("default-src 'self'; script-src 'self' 'unsafe-inline'; "
+                                "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; "
+                                "img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; "
+                                "form-action 'self'; object-src 'none'"),
+    "X-Frame-Options": "DENY",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "strict-origin-when-cross-origin",
+    "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
+}
+if not PROD:
+    @app.middleware("http")
+    async def _security_headers(request: Request, call_next):
+        resp = await call_next(request)
+        for k, v in SECURITY_HEADERS.items():
+            resp.headers.setdefault(k, v)
+        return resp
 if not os.getenv("VERCEL"):  # Vercel 은 public/ 을 CDN 으로 제공 (public 을 mount 하지 말 것 — Vercel 문서)
     app.mount("/img", StaticFiles(directory=PUBLIC / "img"), name="img")
 
@@ -168,8 +190,14 @@ async def index():
 
 
 @app.get("/api/health")
-async def health():
+async def health(request: Request):
     store = get_store()
+    if PROD and not is_admin(request):  # 운영: 내부 정보(모델·공급자·데이터 건수)는 관리자에게만
+        try:
+            await store.stats()
+            return {"status": "ok"}
+        except Exception:
+            return {"status": "db_error"}
     try:
         stats, db_ok = await store.stats(), True
     except Exception as e:
@@ -291,9 +319,12 @@ async def verify_post(pid: str, req: PasswordReq, request: Request):
     """비밀글 확인: 비밀번호 (비밀글 포함 본문·담당부서·답변 확인)."""
     h = await _get_post(pid)
     m = h.metadata
+    if await pw_locked(pid):
+        raise HTTPException(429, "비밀번호를 여러 번 틀려 이 글은 1시간 동안 잠겼습니다. 잠시 후 다시 시도해 주세요.")
     if not m.get("pw_hash"):
         raise HTTPException(403, "비밀번호가 설정되지 않은 글입니다 (시연용 샘플 데이터).")
     if not hmac.compare_digest(_hash_pw(req.password, m.get("pw_salt", "")), m["pw_hash"]):
+        await pw_failed(pid)
         await asyncio.sleep(0.5)  # 무차별 대입 완화
         raise HTTPException(403, "접수번호 또는 비밀번호가 일치하지 않습니다.")
     return _detail(h)

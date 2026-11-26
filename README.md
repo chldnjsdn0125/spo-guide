@@ -59,9 +59,9 @@ uvicorn app.main:app --reload --port 7860   # → http://localhost:7860
 | POST | `/api/posts/{id}/empathize` | 정책제안 추천 (30명 도달 시 '숙성중') |
 | POST | `/api/chat` | 이용 안내 챗봇 (SSE 스트리밍: meta → delta… → done). 대화 기록은 브라우저가 보관 |
 | GET | `/api/insights` | 관리자 리포트 3종 |
-| GET | `/api/health` | 동작 모드·저장소(postgres/memory)·데이터 건수 |
+| GET | `/api/health` | 동작 모드·저장소·데이터 건수 (운영에서는 관리자 토큰이 있을 때만 상세, 없으면 정상 여부만) |
 
-API 문서: `http://localhost:7860/docs`
+API 문서: `http://localhost:7860/docs` (로컬 전용 — 운영에서는 꺼져 있음)
 
 ## 실제 누리집과 맞춘 부분 (2026-11 공개 페이지 조사)
 | 항목 | 반영 내용 |

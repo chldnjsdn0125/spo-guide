@@ -217,3 +217,20 @@ def test_rate_limit_blocks_burst(client, monkeypatch):
     other = client.post("/api/submit", headers={"x-real-ip": "203.0.113.8"}, json={"title": "다른 사람", "body": "다른 사람 등록",
                         "board": "고객의 소리", "password": "pw1234"})
     assert other.status_code == 200                                          # 다른 사람은 영향 없음
+
+
+def test_verify_locks_post_after_repeated_failures(client):
+    """IP 제한과 별개로 글마다 비밀번호 실패를 세어 잠근다 (IP 를 바꿔 가며 대입하는 공격 대비)."""
+    from app.guard import PW_FAIL_LIMIT
+    res = client.post("/api/submit", json={"board": "고객의 소리", "title": "잠금 테스트", "body": "비밀번호 잠금 확인용 글입니다",
+                                           "password": "pw1234", "secret": True}).json()
+    for _ in range(PW_FAIL_LIMIT):
+        assert client.post(f"/api/posts/{res['id']}/verify", json={"password": "wrong"}).status_code == 403
+    # 잠긴 뒤에는 맞는 비밀번호도 거부
+    assert client.post(f"/api/posts/{res['id']}/verify", json={"password": "pw1234"}).status_code == 429
+
+
+def test_security_headers_present(client):
+    r = client.get("/api/meta")
+    assert r.headers["X-Frame-Options"] == "DENY"
+    assert "frame-ancestors 'none'" in r.headers["Content-Security-Policy"]

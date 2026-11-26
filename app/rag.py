@@ -189,6 +189,7 @@ class BaseStore:
     async def increment_likes(self, doc_id: str, board: str, open_status: str, next_status: str,
                               goal: int = 30) -> dict | None: raise NotImplementedError
     async def rate_hit(self, key: str, window_sec: int) -> int: raise NotImplementedError
+    async def rate_count(self, key: str, window_sec: int) -> int: raise NotImplementedError
     async def like_once(self, post_id: str, voter: str) -> bool: raise NotImplementedError
 
 
@@ -329,6 +330,13 @@ class PgStore(BaseStore):
             "RETURNING count", (key, window_sec, window_sec))
         return int(rows[0][0])
 
+    async def rate_count(self, key, window_sec):
+        """창 안의 현재 횟수 (증가 없음)."""
+        rows = await self.db.fetch(
+            "SELECT count FROM rate_limits WHERE key = %s AND window_start >= now() - make_interval(secs => %s)",
+            (key, window_sec))
+        return int(rows[0][0]) if rows else 0
+
     async def like_once(self, post_id, voter):
         rows = await self.db.fetch("INSERT INTO likes (post_id, voter) VALUES (%s, %s) ON CONFLICT DO NOTHING RETURNING post_id",
                                    (post_id, voter))
@@ -434,6 +442,10 @@ class MemoryStore(BaseStore):
             start, n = now, 0
         self._rates[key] = (start, n + 1)
         return n + 1
+
+    async def rate_count(self, key, window_sec):
+        start, n = self._rates.get(key, (0, 0))
+        return n if time.time() - start <= window_sec else 0
 
     async def like_once(self, post_id, voter):
         if (post_id, voter) in self._likes:
