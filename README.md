@@ -140,7 +140,7 @@ LLM이 스스로 적는 확신도는 과신 경향이 있어 단독으로 쓰지
 4. **환경변수** (Vercel → Settings → Environment Variables)
    - `DATABASE_URL` — Neon pooled 연결 문자열 (Vercel Storage 에서 Neon 연동 시 자동 주입)
    - `GEMINI_API_KEY` — 선택. 없으면 오프라인 규칙 모드
-5. 배포 후 `https://<프로젝트>.vercel.app/api/health` 에서 `"store": "postgres"` 와 데이터 건수 확인
+5. 배포 후 `https://<프로젝트>.vercel.app/api/health` 가 `{"status": "ok"}` 인지 확인 (저장소·데이터 건수는 관리자 로그인 토큰을 `X-Admin-Token` 헤더로 보내면 표시)
 
 - 서버리스 함수는 데이터 적재를 하지 않습니다 (콜드 스타트 지연·중복 적재 방지). 적재는 항상 로컬에서 `seed_data.py` / `ingest.py` 로.
 - 추천 수 증가와 30명 도달 시 단계 전환은 SQL 한 문장으로 처리되어 동시 추천에도 정확합니다.
