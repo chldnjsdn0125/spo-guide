@@ -239,3 +239,60 @@ def test_lost_asked_day_newer_than_posts():
     with patch("app.lost.today_kst", return_value=date(2026, 11, 26)):
         assert "아직 공고되지 않음" in asyncio.run(go("어제 가방 잃어버렸어요"))
         assert "아직 공고되지 않음" not in asyncio.run(go("11월 8일에 가방 잃어버렸어요"))
+
+
+def test_phone_guard_removes_unbacked_numbers_across_chunks():
+    """근거에 없는 번호는 조각이 나뉘어 와도 지우고, 확인된 번호는 그대로 둔다."""
+    from app.chat import PhoneGuard, phone_whitelist
+    g = PhoneGuard(phone_whitelist("[연락처] 분당올림픽스포츠센터 전화 031-708-7481"))
+    pieces = ["고객센터(전화: 02", "‑1234‑56", "78)로 문의하세요. 분당은 031-708-", "7481입니다. 수영장 02-2180-3743~4"]
+    out = "".join(g.feed(p) for p in pieces) + g.flush()
+    assert "1234" not in out and "누리집 확인 필요" in out
+    assert "031-708-7481" in out and "02-2180-3743~4" in out  # 확인된 사업장 번호는 유지
+    assert g.removed == ["02‑1234‑5678"]
+
+
+def test_no_answer_phrases_detected():
+    from app.chat import NO_ANSWER_RE
+    for t in ["해당 문의에 대한 구체적인 자료가 없습니다.", "제공된 자료에는 주차선 폭에 관한 내용이 없습니다.",
+              "관련 정보가 포함되어 있지 않습니다.", "정확한 내용은 담당 부서 확인이 필요합니다."]:
+        assert NO_ANSWER_RE.search(t), t
+    for t in ["자유수영은 평일 06:00~22:00입니다.", "11월 9일 만남의 광장에서 가방 1개가 습득됐습니다."]:
+        assert not NO_ANSWER_RE.search(t), t
+
+
+def test_status_sentence_is_server_computed():
+    """운영 여부 첫 문장은 서버가 쓴다 (AI 가 둘째 일요일 휴관을 '운영'으로 뒤집은 사례 방지)."""
+    from datetime import datetime
+    from unittest.mock import patch
+    from app.facility_info import status_sentence
+    with patch("app.facility_info.now_kst", return_value=datetime(2026, 11, 26, 16, 0)):
+        s = status_sentence("다음 달 13일에 올림픽수영장 가도 돼요?", "올림픽수영장")
+        assert s.startswith("12월 13일(일요일)은") and "쉽니다" in s
+        assert "운영합니다" in status_sentence("내일 도서관 열어요?", "지샘터도서관")
+        assert status_sentence("수영장 운영시간 알려줘", "올림픽수영장") is None
+
+
+def test_unanswered_ignores_trailing_caveat():
+    from app.chat import _unanswered
+    assert not _unanswered("시행령 제21조의3에 따라 3영업일 이내에 반환해야 합니다.\n개별 사안은 담당 부서 확인이 필요합니다.")
+    assert not _unanswered("현재 주차 대수는 2,017대입니다.\n전체 주차면수 정보가 없어 만차 여부는 단정하기 어렵습니다.")
+    assert _unanswered("현재 제공된 자료에는 주차선 폭에 관한 내용이 포함되어 있지 않습니다.")
+
+
+def test_rental_info_by_park():
+    from app.rental import rental_info
+    line, src = rental_info("미사경정공원 족구장 대관 취소하면 위약금 있어요?")
+    assert "61일 전" in line and "031-790-8881" in line and "KSPO DOME" not in line
+    line, _ = rental_info("KSPO DOME 대관료 얼마예요?")
+    assert "1,205,000원" in line and "미사" not in line
+    line, src = rental_info("대관 신청 방법")
+    assert "올림픽공원" in line and "미사경정공원" in line and len(src) == 2
+    assert rental_info("수영 강좌 알려줘") is None
+
+
+def test_free_swim_uses_timetable_not_opening_hours():
+    import asyncio
+    from app.courses import course_overview
+    line = asyncio.run(course_overview("올림픽수영장 자유수영 시간"))
+    assert line and "자유수영 시간표" in line and "토.자유수영" not in line

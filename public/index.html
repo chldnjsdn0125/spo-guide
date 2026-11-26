@@ -164,7 +164,7 @@ select.inp { width:auto; min-width:20rem; }
 .kpis { display:grid; grid-template-columns:repeat(4, 1fr); gap:1.6rem; margin-bottom:3rem; }
 .fb { display:block; margin-top:.8rem; font-size:1.25rem; color:var(--navy); border:1px solid var(--line); border-radius:2rem; padding:.3rem 1rem; background:#fff; }
 .fb:disabled { color:#6b7280; }
-.loop_kpis { grid-template-columns:repeat(4, 1fr); } .loop_kpis small { display:block; color:#6b7280; font-size:1.2rem; margin-top:.4rem; }
+.loop_kpis { grid-template-columns:repeat(3, 1fr); } .loop_kpis small { display:block; color:#6b7280; font-size:1.2rem; margin-top:.4rem; }
 .kpis div { border:1px solid var(--line); border-radius:1rem; padding:2rem; } .kpis b { display:block; font-size:3rem; color:var(--navy); }
 .admin_grid { display:grid; grid-template-columns:repeat(3, minmax(0, 1fr)); gap:2rem; }
 .admin_grid h3 { font-size:1.9rem; margin:0 0 1.4rem; color:var(--title); }
@@ -709,8 +709,7 @@ async function viewAdmin() {
     <h3 class="page_title" style="font-size:2.4rem;margin-top:6rem">민원·제안 인사이트</h3>
     <div class="kpis"><div>누적 접수<b>${k.total}</b></div><div>최근 7일<b>${k.last_7d}</b></div><div>반복 주제<b>${k.clusters}</b></div><div>급증 경보<b>${k.alerts}</b></div></div>
     <h3 class="page_title" style="font-size:2rem;margin:0 0 1.4rem">자동 응답 선순환</h3>
-    <div class="kpis loop_kpis"><div>자료로 답한 질문<b>${L.metrics.chat_answered}</b><small>응답률 ${L.metrics.answer_rate ?? '-'}%</small></div>
-      <div>이용자가 해결했다고 답함<b>${L.metrics.self_resolved}</b><small>챗봇 ${L.metrics.chat_helpful} · 작성 도우미 ${L.metrics.helper_resolved}</small></div>
+    <div class="kpis loop_kpis"><div>이용자가 해결했다고 답함<b>${L.metrics.self_resolved}</b><small>챗봇 ${L.metrics.chat_helpful} · 작성 도우미 ${L.metrics.helper_resolved}</small></div>
       <div>못 답한 질문<b>${L.metrics.chat_unanswered}</b><small>민원으로 연결 ${L.metrics.handoff_click}건</small></div>
       <div>승인해 반영한 FAQ<b>${L.admin_faq_count}</b><small>다음 질문부터 자동 응답</small></div></div>
     <div class="admin_grid">
@@ -779,7 +778,10 @@ function adminEdit(p) {
 // ───────────────────────── 이용 안내 챗봇 ─────────────────────────
 // 대화 기록은 이 브라우저 탭(sessionStorage)에만 보관하고, 서버·DB 에는 저장하지 않는다.
 const C = { history: [], busy: false };
-const CHIPS = ['올림픽공원 주차요금', '자유수영 시간', '수강료 환불 기준', '대관 신청 방법'];
+// 처음 화면 예시 질문 — 기관 FAQ 49건의 주제 빈도 상위 6개(운영시간·휴관 10, 위치 9, 대관 8, 주차 8, 요금 4, 강좌 3)에서
+// 하나씩, 실제로 물어봐서 정확히 답하는 것만 둔다 (2026-11-26 확인)
+const CHIPS = ['내일 수영장 열어요?', '올림픽공원 가는 길', '대관 신청 방법', '지금 주차장 붐벼요?',
+  '올림픽공원 주차요금', '분당 수영 저녁반 있어요?'];
 const chatStore = {
   get() { try { return JSON.parse(sessionStorage.getItem('sg_chat')) || []; } catch { return []; } },
   set(v) { try { sessionStorage.setItem('sg_chat', JSON.stringify(v.slice(-20))); } catch {} },
@@ -817,11 +819,11 @@ async function chatSend(text) {
   C.busy = true; $('chatSend').disabled = true; $('chatInput').value = ''; $('chatChips').innerHTML = '';
   C.history.push({ role: 'user', content: text }); chatBubble('user', text);
   const bot = chatBubble('bot', ''); bot.classList.add('typing');
-  let answer = '', sources = [], handoff = null;
+  let answer = '', sources = [], handoff = null, grounded = true;
   const onEvent = (kind, data) => {
     if (kind === 'meta') sources = data.sources || [];
     if (kind === 'delta') { answer += data.text; bot.textContent = tidyAnswer(answer); $('chatBody').scrollTop = $('chatBody').scrollHeight; }
-    if (kind === 'done') handoff = data.handoff;
+    if (kind === 'done') { handoff = data.handoff; grounded = data.grounded !== false; }
   };
   try {
     const r = await fetch('/api/chat', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ messages: C.history.slice(-8) }) });
@@ -842,7 +844,8 @@ async function chatSend(text) {
   } catch { if (!answer) answer = '죄송합니다. 지금은 답변을 드릴 수 없어요. 잠시 후 다시 시도해 주세요.'; bot.textContent = answer; }
   bot.classList.remove('typing');
   C.history.push({ role: 'assistant', content: answer }); chatStore.set(C.history);
-  const titles = sources.map((s) => s.category).filter((v, i, a) => v && a.indexOf(v) === i);
+  // 자료로 답하지 못했으면 출처·'도움이 됐어요'를 띄우지 않는다 (답한 것처럼 보이지 않게)
+  const titles = grounded ? sources.map((s) => s.category).filter((v, i, a) => v && a.indexOf(v) === i) : [];
   if (titles.length) { const src = document.createElement('div'); src.className = 'src'; src.textContent = '출처: ' + titles.join(', '); bot.appendChild(src); }
   if (titles.length && !handoff) {  // 자료로 답한 경우에만 — 해결 여부를 세어 민원 사전 해결 효과를 측정
     const fb = document.createElement('button'); fb.type = 'button'; fb.className = 'fb'; fb.textContent = '👍 도움이 됐어요';

@@ -41,6 +41,10 @@ async def _courses() -> list[dict]:
     return rows
 
 
+def _centers_of(text: str) -> list[str]:
+    return [name for name, keys in CENTER_KEYS if any(k in text for k in keys)]
+
+
 def _center_of(text: str) -> str | None:
     for name, keys in CENTER_KEYS:
         if any(k in text for k in keys):
@@ -55,6 +59,30 @@ def _line(m: dict) -> str:
     return f"  - [{m.get('site')}] " + " · ".join(b for b in bits if b)
 
 
+FREE_SWIM_RE = re.compile(r"자유수영")
+LESSON_WITH_FREE_SAT = re.compile(r"토\.?\s*자유수영")  # '(토.자유수영)' 은 강습반(토요일만 자유수영) — 자유수영 시간표 아님
+
+
+def _free_swim(rows: list[dict], center: str | None) -> str:
+    """'자유수영 시간' → 월 자유수영 반(정해진 시간에 50분)을 사업장별로. 일일 자유수영은 [이용 안내] 요금·규칙 참고."""
+    hit = [m for m in rows if FREE_SWIM_RE.search(m.get("course_name") or "")
+           and not LESSON_WITH_FREE_SAT.search(m.get("course_name") or "")
+           and (not center or m.get("site") == center)]
+    if not hit:
+        where_ = center or "스포츠센터"
+        return (f"[강좌 현황] {where_}의 자유수영 시간표는 강좌 자료에 없음. 운영시간을 자유수영 시간으로 쓰지 말고 "
+                f"해당 센터 전화로 확인하도록 안내.\n{NOTE}")
+    lines = [f"[강좌 현황] 자유수영 시간표 (월 자유수영 = 매월 등록해 정해진 시간대에 50분 이용하는 반)"]
+    for site in sorted({m["site"] for m in hit}):
+        ms = sorted((m for m in hit if m["site"] == site), key=lambda m: m.get("time") or "")
+        lines.append(f"- {site} ({len(ms)}개 반):")
+        lines += [_line(m) for m in ms]
+    lines.append("수영장 운영시간(예: 06:00~22:00)은 자유수영 시간이 아님 — 위 시간표로만 답할 것. "
+                 "일일 자유수영(1회 이용)의 요금·규칙은 [이용 안내]를 따르고, 거기 시간이 없으면 일일 자유수영 시간은 자료에 없다고 말할 것. "
+                 + NOTE)
+    return "\n".join(lines)
+
+
 def is_course_list_question(text: str) -> bool:
     from .agent import SPORTS  # 순환 import 방지
     if not LIST_RE.search(text) and "시간" not in text:
@@ -62,14 +90,23 @@ def is_course_list_question(text: str) -> bool:
     return bool(COURSE_RE.search(text) or any(sp in text for sp in SPORTS))
 
 
-async def course_overview(text: str) -> str | None:
-    """강좌 목록 질문이면 [강좌 현황] 문단, 아니면 None."""
+_ANY = object()
+
+
+async def course_overview(text: str, _center=_ANY) -> str | None:
+    """강좌 목록 질문이면 [강좌 현황] 문단, 아니면 None.
+    센터가 여럿 나오면("일산이랑 분당 중 수영 저녁반은?") 센터마다 따로 집계해 이어 붙인다."""
     if not is_course_list_question(text):
         return None
+    if _center is _ANY and len(cs := _centers_of(text)) > 1:
+        parts = [await course_overview(text, c) for c in cs]
+        return "\n".join(p for p in parts if p) or None
     rows = await _courses()
     if not rows:
         return None
-    center = _center_of(text)
+    center = _center_of(text) if _center is _ANY else _center
+    if "자유수영" in text.replace(" ", ""):
+        return _free_swim(rows, center)
     sports = sorted({(m.get("sport") or "").strip() for m in rows if m.get("sport")}, key=len, reverse=True)
     sport = next((s for s in sports if s and s in text), None)
     if not sport:  # 데이터에 없는 종목을 물은 경우 ("클라이밍 수업 있어요?") → '없음'으로 답하도록

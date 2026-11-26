@@ -1,6 +1,6 @@
 """민원 선순환: 자동 응답 → 못 답한 질문 수집 → 담당자 FAQ 승인 → 챗봇 지식에 즉시 반영.
 
-    ① 챗봇·작성 도우미가 공공데이터로 답함 (자동 응답 수·'해결됐어요' 수를 센다)
+    ① 챗봇·작성 도우미가 공공데이터로 답함 (이용자가 '해결됐어요'를 누른 수를 센다)
     ② 근거를 못 찾은 '서비스 관련' 질문만 개인정보를 가린 뒤 저장 (chat_miss)
     ③ 관리자 인사이트에서 반복 민원 + 못 답한 질문을 주제별로 묶어 FAQ 후보로 제시
     ④ 담당자가 답변을 확정하면 지식베이스(kb)에 바로 추가 → 다음 같은 질문부터 자동 응답
@@ -27,7 +27,7 @@ log = logging.getLogger("spo.loop")
 MISS_KIND, ADMIN_FAQ_KIND = "chat_miss", "faq_admin"
 ADMIN_FAQ_SOURCE = "담당자 승인 FAQ (스포-가이드)"
 METRIC_WINDOW = 10 * 365 * 86400  # 누적 카운터 (요청 제한 테이블을 재사용)
-METRICS = ("chat_answered", "chat_unanswered", "chat_helpful", "helper_resolved", "handoff_click", "faq_approved")
+METRICS = ("chat_unanswered", "chat_helpful", "helper_resolved", "handoff_click", "faq_approved")
 FEEDBACK_KINDS = {"chat_helpful", "helper_resolved", "handoff_click"}  # 화면에서 보낼 수 있는 것만
 
 
@@ -46,8 +46,6 @@ async def metrics() -> dict:
             out[m] = await store.rate_count(f"metric:{m}", METRIC_WINDOW)
         except Exception:
             out[m] = 0
-    asked = out["chat_answered"] + out["chat_unanswered"]
-    out["answer_rate"] = round(out["chat_answered"] / asked * 100) if asked else None
     out["self_resolved"] = out["chat_helpful"] + out["helper_resolved"]
     return out
 

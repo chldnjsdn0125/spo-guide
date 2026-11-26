@@ -255,7 +255,7 @@ def test_loop_unanswered_question_becomes_faq_and_is_searchable(client):
 
     h = admin_headers(client)
     rep = client.get("/api/insights", headers=h).json()
-    assert {"chat_answered", "chat_unanswered", "self_resolved"} <= set(rep["loop"]["metrics"])
+    assert {"chat_unanswered", "self_resolved"} <= set(rep["loop"]["metrics"]) and "chat_answered" not in rep["loop"]["metrics"]
     miss = next(m for t in [rep["loop"]["misses"]] for m in t if any("드라이기" in e for e in m["examples"]))
 
     assert client.post("/api/admin/faq", json={"question": "드라이기 시간", "answer": "관리자만 등록할 수 있어야 합니다."}).status_code == 401

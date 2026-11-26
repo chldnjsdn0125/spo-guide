@@ -21,8 +21,9 @@ from typing import AsyncIterator
 from .agent import SYSTEM_GUARD, rule_analysis
 from .config import BOARD_VOC, CATEGORY_LABELS, TIME_RULE, settings, today_line
 from .live import parking_now, weather_now
-from .facility_info import INFO, facility_info
+from .facility_info import INFO, facility_info, status_sentence
 from .lost import lost_info
+from .rental import rental_info
 from .places import location_info, site_in
 from .llm import gemini, groq
 from .courses import course_overview
@@ -42,10 +43,12 @@ SCOPE_RULE = """- 먼저 질문이 안내 범위인지 판단한다. 범위: 올
   범위 밖 질문(시설 방문과 관계없는 일반 상식·시세·다른 기관 등)이면 "죄송하지만 이 챗봇은 한국체육산업개발 시설 이용 안내만 도와드릴 수 있어요."라고만 답하고, 민원 문의를 권하지 않는다.
 """
 CHAT_RULES = """- 질문에는 [참고 자료]에 있는 내용만으로 답한다. 자료에 없는 시간·요금·규정은 절대 지어내지 않는다.
-- 전화번호·주소·URL은 [참고 자료]에 적힌 것만 그대로 쓴다. 자료에 없으면 번호를 만들지 말고 쓰지 않는다.
+- 전화번호·주소·URL은 [참고 자료]에 적힌 것만 그대로 쓴다. 자료에 없으면 번호를 만들지 말고 쓰지 않는다. 번호에는 자료에 적힌 사업장 이름을 그대로 붙이고, '대표번호'·'고객센터' 같은 이름을 지어 붙이지 않는다.
+- 물어본 시설(스케이트장·테니스장·대관 등)의 번호가 자료에 없으면 다른 사업장 번호로 대신하지 말고, 자료에 그 번호가 없다고 말한다.
 - [유실물 안내]가 있으면: 비슷한 습득물이 있으면 접수일·품명·습득장소와 보관 안내센터 전화번호를 하나씩 먼저 알려 준다. '습득물 없음'이면 최근 공고에는 없다고 분명히 말하고 안내센터 문의를 권한다. 공고 기준일을 함께 밝힌다. 자료에 없는 메뉴 경로나 다른 전화번호는 덧붙이지 않는다.
 - 자료로 답했으면 '담당 부서 확인이 필요합니다'·'민원으로 문의' 문장을 붙이지 않는다. 필요하면 마지막에 문의 전화번호만 한 줄 덧붙인다.
 - 시설·이용 관련 질문인데 자료로 답할 수 없으면 "정확한 내용은 담당 부서 확인이 필요합니다. 민원으로 문의해 주시면 답변드립니다."라고 안내한다.
+- 법령 조문은 조문 번호·항목 이름·기간(일수)을 한 묶음으로 그대로 옮긴다. 다른 조문이나 다른 호의 항목과 기간을 섞거나 바꿔 붙이지 않는다(예: 질의민원 제14조 1호·2호, 건의민원 제15조는 각각 따로).
 - 요일·시간·요금·인원·날짜 같은 숫자 정보는 [참고 자료]에 적힌 그대로 옮긴다. 바꿔 말하거나 요약하지 않는다(예: '월·수·금'을 '매일'로 쓰지 않음).
   같은 강좌인데 자료끼리 표기가 다르면(예: 강좌명에는 '화목', 요일 칸에는 '월~일') 추측하지 말고 두 표기를 그대로 알려 준다.
 - 법령을 근거로 답할 때는 법령명과 조문을 밝히고 적용 조건(예: 약관에 따로 정하지 않은 경우)을 함께 알려 준다. 법령상 일반 기준임을 밝히고, 개별 사안은 담당 부서 확인이 필요하다고 덧붙인다.
@@ -67,7 +70,7 @@ CHAT_RULES = """- 질문에는 [참고 자료]에 있는 내용만으로 답한�
 
 # 불편 신고·건의·제안처럼 '접수'가 필요한 의도
 HANDOFF_RE = re.compile(r"불편|고장|안\s*나와|안\s*돼|불친절|개선|건의|제안|요청|해\s*주세요|해주세요|만들어|개설|신설|"
-                        r"늘려|바꿔|환불해|신고|항의|민원")
+                        r"늘려|바꿔|환불해|신고|항의|민원\s*(을|를)?\s*(넣|접수|제기|신청|올리|남기)")  # "민원 처리 기간"은 접수 의도 아님
 
 
 LIVE_PARKING_RE = re.compile(r"주차.*(지금|현재|붐비|혼잡|자리|여유|만차|몇\s*대)|(지금|현재).*주차")
@@ -93,7 +96,63 @@ def _clean(messages: list[dict]) -> list[dict]:
     return out
 
 
-NO_ANSWER_RE = re.compile(r"담당 부서 확인|확인이 필요|확인되지 않|포함되어 있지 않|자료에(는)? (없|나와 있지)|정보가 없|알 수 없|찾지 못")
+# 답변이 '자료 없음'으로 끝났는지 (근거 자료가 붙었어도 못 답한 것으로 본다)
+NO_ANSWER_RE = re.compile(r"(자료|정보|내용|데이터|안내)(가|이|는|에는|에서는|에)?\s*(없|포함되어 있지|나와 있지|확인되지|찾을 수 없)"
+                          r"|담당 부서 확인|확인이 필요|확인할 수 없|알 수 없|찾지 못|답변(을)? 드리기 어렵")
+
+REPEAT_RE = re.compile(r"\d+\s*일.*(쉬|휴관|운영|개방|열)")
+STANDARD_NO_ANSWER = "정확한 내용은 담당 부서 확인이 필요합니다"
+CAVEAT_RE = re.compile(r"개별\s*사안[^.\n]*|[^.\n]*누리집[^.\n]*확인[^.\n]*")  # 정상 답변 끝에 붙는 안내 문구
+
+
+def _unanswered(answer: str) -> bool:
+    """못 답했는지: 표준 문장이 있거나, 첫 문장이 '자료 없음'이면. (끝의 '개별 사안은 확인' 같은 안내는 보지 않음)"""
+    if STANDARD_NO_ANSWER in answer:
+        return True
+    body = CAVEAT_RE.sub("", answer).strip()
+    first = re.split(r"(?<=[.!?。])\s|\n", body, maxsplit=1)[0] if body else ""
+    return bool(NO_ANSWER_RE.search(first))
+
+
+# ── 전화번호 검증: 답변의 번호가 근거 자료(또는 확인된 사업장 번호)에 없으면 내보내지 않는다 ──
+PHONE_RE = re.compile(r"(?<![\d])(0\d{1,2})\s*[‑\-–.)]\s*(\d{3,4})\s*[‑\-–.]\s*(\d{4})(?:\s*~\s*\d{1,2})?(?![\d])"
+                      r"|(?<![\d])(1[5-9]\d{2})\s*[‑\-–]\s*(\d{4})(?![\d])")
+PHONE_TAIL_RE = re.compile(r"[\d‑\-–.~() ]*$")  # 스트리밍 중 아직 끝나지 않았을 수 있는 번호 꼬리
+
+
+def _phone_key(m: re.Match) -> str:
+    return "".join(g for g in m.groups() if g)
+
+
+def phone_whitelist(*texts: str) -> set[str]:
+    keys = {_phone_key(m) for t in texts for m in PHONE_RE.finditer(t or "")}
+    keys |= {_phone_key(m) for p in INFO.values() for m in PHONE_RE.finditer(p.get("phone") or "")}
+    return keys
+
+
+class PhoneGuard:
+    """스트리밍 조각을 받아, 근거 없는 전화번호를 지운 텍스트만 내보낸다 (번호가 조각 경계에 걸리면 잠시 보류)."""
+    def __init__(self, allowed: set[str]):
+        self.allowed, self.buf, self.removed = allowed, "", []
+
+    def _clean(self, text: str) -> str:
+        def sub(m: re.Match) -> str:
+            if _phone_key(m) in self.allowed:
+                return m.group(0)
+            self.removed.append(m.group(0))
+            return "누리집 확인 필요"
+        return PHONE_RE.sub(sub, text)
+
+    def feed(self, piece: str) -> str:
+        self.buf += piece
+        tail = PHONE_TAIL_RE.search(self.buf)
+        cut = tail.start() if tail and re.search(r"\d", tail.group(0)) else len(self.buf)
+        out, self.buf = self._clean(self.buf[:cut]), self.buf[cut:]
+        return out
+
+    def flush(self) -> str:
+        out, self.buf = self._clean(self.buf), ""
+        return out
 
 # 서비스 관련 질문인지 (범위 밖 질문 — 날씨 등 — 에는 민원 접수를 권하지 않기 위함)
 DOMAIN_RE = re.compile(r"공원|센터|스포츠|수영|강좌|강습|수강|회원|주차|대관|예약|요금|환불|시설|샤워|탈의|사물함|"
@@ -168,9 +227,14 @@ async def chat_stream(messages: list[dict]) -> AsyncIterator[str]:
         keep = {h.metadata.get("title") for h in hits}
         sources = loc[1] + [x for x in sources if x["title"] in keep]
     info = facility_info(user_texts[-1], site_in(user_texts[-1]))
+    lead = None  # 운영 여부처럼 서버가 계산한 결론은 AI 에게 맡기지 않고 첫 문장으로 직접 씀
     if info:  # 운영시간·휴관·전화·등록 일정 → 확인된 이용안내 + 오늘 휴관 여부(서버 계산)
         live_line = (live_line + "\n" if live_line else "") + info[0]
         sources = info[1] + sources
+        lead = status_sentence(user_texts[-1], site_in(user_texts[-1]))
+        if lead:
+            live_line += (f"\n[이미 화면에 쓴 첫 문장] {lead}\n→ 운영 여부는 다시 말하거나 바꾸지 말고, "
+                          "이 문장 바로 뒤에 이어질 내용(운영시간·전화 등 질문에 필요한 것)만 쓴다.")
     elif (site := site_in(user_texts[-1])) and site in INFO:  # 다른 질문이라도 연락처는 확인된 번호만 쓰도록
         contact = f"[연락처] {site} 전화 {INFO[site]['phone']} · 안내 {INFO[site]['url']}"
         live_line = (live_line + "\n" if live_line else "") + contact
@@ -182,6 +246,10 @@ async def chat_stream(messages: list[dict]) -> AsyncIterator[str]:
     if lost:
         live_line = (live_line + "\n" if live_line else "") + lost[0]
         sources = lost[1] + sources
+    rental = rental_info(user_texts[-1])  # 대관 절차·요금·위약금 (누리집에서 확인한 정보)
+    if rental:
+        live_line = (live_line + "\n" if live_line else "") + rental[0]
+        sources = rental[1] + sources
     course_line = None
     try:  # "열려 있는 강좌 알려줘" 같은 목록 질문 → 정형 집계 (벡터 검색은 몇 개만 걸림)
         course_line = await course_overview(user_texts[-1])
@@ -190,7 +258,7 @@ async def chat_stream(messages: list[dict]) -> AsyncIterator[str]:
     if course_line:  # 집계가 있으면 검색으로 걸린 개별 강좌 몇 개는 빼서 '이것만 운영'으로 오해하지 않게
         hits = [h for h in hits if h.metadata.get("doc_type") != "course"]
         keep = {h.metadata.get("title") for h in hits}
-        sources = [x for x in sources if x["title"] in keep or x.get("category") in ("실시간 주차현황", "실시간 날씨", "위치 안내", "이용 안내")]
+        sources = [x for x in sources if x["title"] in keep or x.get("category") in ("실시간 주차현황", "실시간 날씨", "위치 안내", "이용 안내", "대관 안내", "유실물 정보")]
         sources.insert(0, {"title": "센터별 강좌 현황 집계", "category": "스포츠센터 강좌", "source": "공공데이터포털 강좌정보"})
     yield _sse("meta", {"sources": sources})
 
@@ -210,9 +278,29 @@ async def chat_stream(messages: list[dict]) -> AsyncIterator[str]:
                 stream = gemini.stream_text(convo, model=model_of(LIGHT), thinking=settings.thinking_light)
             else:
                 continue
+            guard = PhoneGuard(phone_whitelist(ctx))
+            if lead and not answered:
+                answered = lead + "\n"
+                yield _sse("delta", {"text": answered})
+            head, head_done = "", not lead  # 서버가 쓴 첫 문장을 AI 가 첫 줄에서 반복하면 버림
             async for piece in stream:
-                answered += piece
-                yield _sse("delta", {"text": piece})
+                if not head_done:
+                    head += piece
+                    if "\n" not in head and len(head) < 160:
+                        continue
+                    first, _, rest = head.partition("\n")
+                    head_done = True
+                    piece = rest if REPEAT_RE.search(first) else head
+                out = guard.feed(piece)
+                if out:
+                    answered += out
+                    yield _sse("delta", {"text": out})
+            out = guard.flush()
+            if out:
+                answered += out
+                yield _sse("delta", {"text": out})
+            if guard.removed:
+                log.warning("근거 없는 전화번호 %d개 제거", len(guard.removed))
             if not answered.strip():  # 오류 없이 빈 응답 → 다음 공급자
                 continue
             engine = provider
@@ -231,13 +319,11 @@ async def chat_stream(messages: list[dict]) -> AsyncIterator[str]:
         yield _sse("delta", {"text": text})
 
     # 근거 자료가 붙었어도 답변이 '확인 필요'로 끝났으면 못 답한 것으로 본다 (지표·FAQ 후보·민원 연결)
-    grounded = bool(hits or live_line or course_line) and not NO_ANSWER_RE.search(answered)
+    grounded = bool(hits or live_line or course_line) and not _unanswered(answered)
     # 선순환 지표: 자료로 답한 질문 / 서비스 관련인데 못 답한 질문(→ FAQ 후보로 저장)
-    from .loop import bump, save_miss
+    from .loop import bump, save_miss  # 답한 질문은 세지 않음 (이용자 수만큼 늘어날 뿐 의미 없음)
     last = user_texts[-1]
-    if grounded:
-        await bump("chat_answered")
-    elif DOMAIN_RE.search(last) and not WEATHER_RE.search(last):
+    if not grounded and DOMAIN_RE.search(last) and not WEATHER_RE.search(last):
         await bump("chat_unanswered")
         await save_miss(last)
-    yield _sse("done", {"engine": engine, "handoff": _handoff(user_texts, grounded=grounded)})
+    yield _sse("done", {"engine": engine, "grounded": grounded, "handoff": _handoff(user_texts, grounded=grounded)})

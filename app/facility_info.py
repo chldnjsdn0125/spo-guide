@@ -238,3 +238,44 @@ def facility_info(text: str, site: str | None) -> tuple[str, list[dict]] | None:
         lines.append(f"- {n}: " + " · ".join(x for x in parts if x))
     srcs = [{"title": f"{n} 이용안내", "category": "이용 안내", "source": SRC} for n in names[:3]]
     return "\n".join(lines), srcs
+
+
+STATUS_Q = re.compile(r"열어|열려|여나|운영\s*(해|하|돼|되|중)|영업|쉬|휴관|문\s*(열|닫)|가도|가면|이용\s*(가능|돼|되|할 수)")
+
+
+def _eun(word: str) -> str:
+    """받침이 있으면 '은', 없으면 '는'."""
+    ch = next((c for c in reversed(word) if "가" <= c <= "힣"), "가")  # 괄호·숫자는 건너뜀
+    return "은" if (ord(ch) - 0xAC00) % 28 else "는"
+
+
+def status_sentence(text: str, site: str | None) -> str | None:
+    """'다음 달 13일에 수영장 가도 돼요?' → 서버가 계산한 운영 여부를 첫 문장으로 (AI 가 날짜 판단을 뒤집지 않게)."""
+    if site not in INFO or not STATUS_Q.search(text):
+        return None
+    d = target_date(text)
+    hol = _holiday(d)
+    wd = WEEKDAY_KO[d.weekday()]
+    today = now_kst().date()
+    word = {0: "오늘", 1: "내일", 2: "모레"}.get((d - today).days)
+    when = f"{word}({d.month}월 {d.day}일 {wd}요일)" if word else f"{d.month}월 {d.day}일({wd}요일)"
+    if hol:
+        when += f" {hol}"
+    s = f"{site}{_eun(site)}"
+    kind = INFO[site]["kind"]
+    j = _eun(word) if word and not hol else _eun(when)  # '모레(…토요일)는' — 괄호 앞 단어 기준
+    if kind == "center":
+        if _is_second_sunday(d):
+            return f"{when}{j} 매월 두 번째 일요일 정기휴관일이라 {s} 쉽니다."
+        if hol and ("설날" in hol or "추석" in hol):
+            return f"{when}{j} 정기휴관일은 아니지만, 명절 휴관 여부는 자료에 없어 {s} 전화로 확인이 필요합니다."
+        return f"{when}{j} 정기휴관일이 아니라 {s} 운영합니다({'주말·공휴일' if d.weekday() >= 5 or hol else '평일'} 운영시간 적용)."
+    if kind == "library":
+        if d.weekday() == 0:
+            return f"{when}{j} 월요일 정기휴관이라 {s} 쉽니다."
+        if hol:
+            return f"{when}{j} 법정공휴일이라 {s} 쉽니다."
+        return f"{when}에 {s} 운영합니다({'토·일 09:00~18:00' if d.weekday() >= 5 else '평일 09:00~19:00'})."
+    if kind == "park":
+        return f"{when}에도 {s} 연중무휴로 개방합니다."
+    return None
