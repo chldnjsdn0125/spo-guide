@@ -320,7 +320,7 @@ async def chat_stream(messages: list[dict]) -> AsyncIterator[str]:
 
     # 근거 자료가 붙었어도 답변이 '확인 필요'로 끝났으면 못 답한 것으로 본다 (지표·FAQ 후보·민원 연결)
     grounded = bool(hits or live_line or course_line) and not _unanswered(answered)
-    # 선순환 지표: 자료로 답한 질문 / 서비스 관련인데 못 답한 질문(→ FAQ 후보로 저장)
+    # 선순환: 서비스 관련인데 못 답한 질문만 세고 FAQ 후보로 저장 (답한 질문 수는 세지 않음)
     from .loop import bump, save_miss  # 답한 질문은 세지 않음 (이용자 수만큼 늘어날 뿐 의미 없음)
     last = user_texts[-1]
     if not grounded and DOMAIN_RE.search(last) and not WEATHER_RE.search(last):
