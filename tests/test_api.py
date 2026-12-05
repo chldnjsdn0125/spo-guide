@@ -280,3 +280,12 @@ def test_cron_lost_requires_secret_or_admin(client):
     assert client.get("/api/cron/lost", headers={"Authorization": "Bearer guess"}).status_code == 401
     # 관리자는 수동 실행 가능 (테스트 환경엔 키가 없어 받지 않고 끝남)
     assert client.get("/api/cron/lost", headers=admin_headers(client)).json()["ok"] is False
+
+
+def test_admin_hint_shown_for_judging_and_can_be_turned_off(client, monkeypatch):
+    """심사 기간: 관리자 로그인 화면용 비밀번호를 meta 로 내려줌 (코드엔 값 없음). SHOW_ADMIN_HINT=off 면 숨김."""
+    import dataclasses
+    import app.main as main
+    assert client.get("/api/meta").json()["admin_hint"] == "test-admin-pw"
+    monkeypatch.setattr(main, "settings", dataclasses.replace(main.settings, show_admin_hint=False))
+    assert client.get("/api/meta").json()["admin_hint"] is None

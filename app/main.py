@@ -218,7 +218,9 @@ async def meta():
             "voc_types": VOC_TYPES, "voc_fields": VOC_FIELDS, "policy_fields": POLICY_FIELDS,
             "program_facilities": PROGRAM_FACILITIES,
             "mode": "gemini" if gemini.enabled else "offline",
-            "models": {"light": settings.llm_light, "heavy": settings.llm_heavy}}
+            "models": {"light": settings.llm_light, "heavy": settings.llm_heavy},
+            # 심사용으로 공개하는 관리자 비밀번호 (SHOW_ADMIN_HINT=off 면 숨김). 심사 후 비밀번호를 바꾸면 표시도 따라 바뀜
+            "admin_hint": settings.admin_password if settings.show_admin_hint and settings.admin_password else None}
 
 
 @app.post("/api/analyze")

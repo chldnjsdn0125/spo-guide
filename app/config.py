@@ -156,6 +156,8 @@ class Settings:
     live_weather: bool = _s("LIVE_WEATHER", "on").lower() not in ("off", "0", "false")
     # 관리자 로그인 비밀번호 (비우면 관리자 기능 비활성) · 요청 횟수 제한
     admin_password: str = _s("ADMIN_PASSWORD")
+    # 경진대회 심사 기간에만: 관리자 로그인 화면에 비밀번호를 연하게 표시 (값은 환경변수에서 읽어 코드·GitHub 에 남지 않음)
+    show_admin_hint: bool = _s("SHOW_ADMIN_HINT", "on").lower() not in ("off", "0", "false")
     rate_limit: bool = _s("RATE_LIMIT", "on").lower() not in ("off", "0", "false")
     top_k: int = 8
     misroute_min_conf: float = _f("MISROUTE_MIN_CONFIDENCE", 0.6)
